@@ -35,6 +35,11 @@ from training.agents.reward_cppo import kernel
 from training.agents.reward_cppo.networks import Actor, FutureStateEncoder, SAEncoder
 
 
+# Reported per update under gradient/ (training/ holds the per-eval means).
+GRADIENT_METRICS = ("critic_loss", "categorical_accuracy", "absorbing_fraction", "actor_loss",
+                    "ppo_loss", "entropy", "approx_kl", "advantage_std")
+
+
 def _check_config(num_envs, unroll_length, batch_size, discounting, temperature,
                   num_fourier_features, num_mc_samples, num_updates_per_batch):
     if (num_envs * unroll_length) % batch_size:
@@ -72,6 +77,7 @@ def train(
         max_future_lag: Optional[int] = None,
         hidden_dim: int = 512,
         num_hidden_layers: int = 4,
+        gradient_log_interval: int = 10,
         num_evals: int = 5,
         num_eval_envs: int = 128,
         deterministic_eval: bool = False,
@@ -94,6 +100,8 @@ def train(
       max_future_lag: optional cap on the geometric lag, bounding the on-policy
         continuation past each rollout (default: the episode length).
       hidden_dim, num_hidden_layers: width and depth of all three MLPs.
+      gradient_log_interval: report `gradient/*` metrics of every N-th update
+        (each averaged over that update's minibatches and epochs); 0 disables.
 
     Returns:
       (make_policy, actor_params, metrics, eval_env)
@@ -315,23 +323,45 @@ def train(
         metrics = evaluator.run_evaluation(actor_state.params, training_metrics={})
         progress_fn(0, metrics)
 
+    def log_gradient_metrics(step, train_metrics):
+        values = jax.device_get({k: train_metrics[k] for k in GRADIENT_METRICS})
+        row = {f"gradient/{k}": float(v) for k, v in values.items()}
+        # Actor and critic take the same number of minibatch steps per update.
+        row["gradient/gradient_step"] = int(actor_state.step)
+        progress_fn(step, row)
+
+    if gradient_log_interval > 0:
+        try:
+            import wandb
+            if wandb.run is not None:
+                wandb.define_metric("gradient/gradient_step")
+                wandb.define_metric("gradient/*", step_metric="gradient/gradient_step")
+        except ImportError:
+            pass
+
     current_step = 0
     loop_key = key
     done_updates = 0
     for _ in range(num_chunks):
         t0 = time.time()
-        train_metrics = None
+        chunk_sum, chunk_updates = None, 0
         for _ in range(min(updates_per_chunk, num_updates - done_updates)):
             loop_key, update_key = jax.random.split(loop_key)
             actor_state, sa_state, future_state, env_state, train_metrics = update(
                 actor_state, sa_state, future_state, env_state, update_key)
             done_updates += 1
-        if train_metrics is None:
+            chunk_updates += 1
+            chunk_sum = train_metrics if chunk_sum is None else jax.tree_util.tree_map(
+                jnp.add, chunk_sum, train_metrics)
+            if gradient_log_interval > 0 and done_updates % gradient_log_interval == 0:
+                log_gradient_metrics(done_updates * steps_per_update, train_metrics)
+        if chunk_sum is None:
             break
         jax.block_until_ready(actor_state.params)
-        chunk_updates = done_updates - current_step // steps_per_update
         current_step = done_updates * steps_per_update
-        training_metrics = {f"training/{k}": float(v) for k, v in jax.device_get(train_metrics).items()}
+        # Mean over every update since the previous eval.
+        training_metrics = {f"training/{k}": float(v) / chunk_updates
+                            for k, v in jax.device_get(chunk_sum).items()}
         training_metrics["training/sps"] = chunk_updates * steps_per_update / (time.time() - t0)
         progress_fn(current_step, training_metrics)
 

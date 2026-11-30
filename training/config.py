@@ -204,6 +204,8 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--num_hidden_layers", type=int, default=4, help="Reward CPPO: MLP depth")
     parser.add_argument("--max_future_lag", type=optional_int_type, default=None,
                         help="Reward CPPO: cap on the geometric future lag (default: episode length)")
+    parser.add_argument("--gradient_log_interval", type=int, default=10,
+                        help="Reward CPPO: log gradient/* metrics every N updates (0 disables)")
 
     # --- SAC-Lag (off-policy) ---
     parser.add_argument("--cost_conditioning", type=bool_type, nargs="?", const=True, default=False,
