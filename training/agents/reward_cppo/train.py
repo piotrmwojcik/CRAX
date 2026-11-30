@@ -70,6 +70,7 @@ def train(
         max_grad_norm: Optional[float] = 1.0,
         discounting: float = 0.99,
         clipping_epsilon: float = 0.2,
+        advantage_std_floor: float = 0.0,
         entropy_cost: float = 1e-3,
         num_mc_samples: int = 32,
         repr_dim: int = 64,
@@ -95,6 +96,9 @@ def train(
     Args beyond the usual PPO ones:
       batch_size: InfoNCE and PPO minibatch size (the critic's number of negatives + 1).
       num_updates_per_batch: epochs over each rollout, for both critic and actor.
+      advantage_std_floor: advantages are divided by max(std, floor) instead of
+        std, so near-zero advantages (e.g. once falls vanish) are not scaled up
+        to unit size. Measured in raw Q units.
       critic_epochs: critic epochs per rollout, if different (default: num_updates_per_batch).
       critic_learning_rate: Adam learning rate of both encoders.
       num_mc_samples: policy actions averaged to estimate V(s).
@@ -291,7 +295,8 @@ def train(
         _, (q, v) = jax.lax.scan(score_batch, value_key, minibatches((data["obs"], data["action"]), order))
         advantage = (q - v).reshape(-1)
         actor_data = {"obs": data["obs"], "x_t": data["x_t"], "old_log_prob": data["old_log_prob"],
-                      "advantage": (advantage - advantage.mean()) / (advantage.std() + 1e-8)}
+                      "advantage": (advantage - advantage.mean())
+                                   / (jnp.maximum(advantage.std(), advantage_std_floor) + 1e-8)}
 
         # Actor.
         def fit_actor(state, batch):
