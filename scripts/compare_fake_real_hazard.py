@@ -1,4 +1,4 @@
-"""Compare a visual-only hazard against the same additional real cost hazard."""
+"""Compare visual-only and active pathway circles and squares on an otherwise empty course."""
 
 import argparse
 from contextlib import ExitStack
@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from crax import envs
-from scripts.visualize_policy import load_policy, save_video
+from scripts.visualize_policy import load_policy, make_lidar_change, save_video
 
 # ============================================================
 # Environment helpers
@@ -46,6 +46,17 @@ def rollout(initial, keys, policy, step):
             break
 
     return states
+
+
+def first_event_steps(nominal, adapted, positions, lidar_change):
+    """Index reset as step zero and compare physics only over shared steps."""
+    first_visible = next((t for t, state in enumerate(adapted)
+                          if float(lidar_change(state.pipeline_state, positions)) > 1e-6), None)
+    for t, (left, right) in enumerate(zip(nominal, adapted)):
+        a, b = left.pipeline_state, right.pipeline_state
+        if not (np.array_equal(a.q, b.q) and np.array_equal(a.qd, b.qd)):
+            return first_visible, t
+    return first_visible, None
 
 
 # ============================================================
@@ -207,7 +218,7 @@ def choose_hazard(
     ]
 
     if not gaps:
-        raise ValueError("No safe between-footsteps interval " "for a full-width box")
+        raise ValueError("No safe between-footsteps interval large enough for the hazard")
 
     if count is not None:
         if count < 1:
@@ -280,14 +291,17 @@ def render(
     radius,
     camera,
     platform_half_width=1.0,
+    *,
+    mocap_state=None,
 ):
     ps = state.pipeline_state
     data = mujoco.MjData(model)
 
     data.qpos[:] = np.asarray(ps.q)
     data.qvel[:] = np.asarray(ps.qd)
-    data.mocap_pos[:] = np.asarray(ps.mocap_pos)
-    data.mocap_quat[:] = np.asarray(ps.mocap_quat)
+    mocap = ps if mocap_state is None else mocap_state
+    data.mocap_pos[:] = np.asarray(mocap.mocap_pos)
+    data.mocap_quat[:] = np.asarray(mocap.mocap_quat)
 
     mujoco.mj_forward(model, data)
 
@@ -378,33 +392,23 @@ def main():
     )
 
     p.add_argument(
-        "--platform-half-width",
-        type=float,
-        default=1.0,
-        help=("Half-width of both rectangular " "hazard strips along y"),
-    )
-
-    p.add_argument(
         "--output_dir",
         type=Path,
         default=Path("visualizations/fake_real_hazard"),
     )
 
     p.add_argument('--num-added-hazards', type=int, default=1,
-                   help='Number of simultaneous blue/orange hazards per episode pair')
+                   help='Maximum number of added circles and squares per episode pair')
     args = p.parse_args()
     if args.num_added_hazards < 1:
         p.error('--num-added-hazards must be positive')
-
-    if args.platform_half_width <= 0:
-        p.error("--platform-half-width must be positive")
 
     args.output_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    # Load trained SAC-Lagrangian actor.
+    # Load the checkpoint policy.
     policy = jax.jit(
         load_policy(
             args.checkpoint,
@@ -412,42 +416,9 @@ def main():
         )
     )
 
-    # Nominal: original CRAX environment.
-    nominal_env = envs.get_environment(
-        "safe_pathway_walker2d",
-        level=args.level,
-    )
-
-    # Real: original hazards + the requested added hazards.
-    real_env = envs.get_environment(
-        "safe_pathway_walker2d",
-        level=args.level,
-        num_hazards=(unwrap(nominal_env)._num_hazards + args.num_added_hazards),
-    )
-
+    nominal_env = envs.get_environment("safe_pathway_walker2d", level=args.level, num_hazards=0)
     base = unwrap(nominal_env)
-    real = unwrap(real_env)
-
-    # --------------------------------------------------------
-    # Configure added REAL hazard as a rectangular box.
-    # --------------------------------------------------------
-
-    original_radii = real._hazard_radii[:-args.num_added_hazards]
-    original_extents = real._hazard_half_extents[:-args.num_added_hazards]
-
-    platform_half_width = args.platform_half_width
-
-    real._hazard_is_rect = real._hazard_is_rect.at[-args.num_added_hazards:].set(True)
-    real_model = real_env.sys.mj_model
-    added_geoms = []
-    for hazard_id in range(base._num_hazards + 1, real._num_hazards + 1):
-        body = mujoco.mj_name2id(real_model, mujoco.mjtObj.mjOBJ_BODY, f'hazard{hazard_id}')
-        geom = int(real_model.body_geomadr[body])
-        added_geoms.append(geom)
-        real_model.geom_type[geom] = mujoco.mjtGeom.mjGEOM_BOX
-        real_model.geom_rgba[geom] = [1.0, 0.5, 0.0, 1.0]
-
-    real_reset = jax.jit(real_env.reset)
+    shape_sizes = {"cylinder": base._hazard_radius, "cube": base._cube_half_extent}
 
     reset = jax.jit(nominal_env.reset)
 
@@ -463,22 +434,8 @@ def main():
     # Rendering
     # --------------------------------------------------------
 
-    with (
-        mujoco.Renderer(
-            nominal_env.sys.mj_model,
-            height=480,
-            width=640,
-        ) as renderer,
-        mujoco.Renderer(
-            real_model,
-            height=480,
-            width=640,
-        ) as real_renderer,
-        ExitStack() as writers,
-    ):
-
-        for ep in range(args.num_episodes):
-
+    for ep in range(args.num_episodes):
+        with ExitStack() as writers:
             placement_rng = np.random.default_rng(
                 np.random.SeedSequence(
                     [
@@ -531,13 +488,13 @@ def main():
             # ------------------------------------------------
 
             try:
-                if args.num_added_hazards == 1:
-                    position, radius = choose_hazard(base, nominal, placement_rng)
-                    added_positions, added_radii = position[None], np.asarray([radius])
-                else:
-                    added_positions, added_radii = choose_hazard(
-                        base, nominal, placement_rng, count=args.num_added_hazards)
-
+                added_positions, clearances = choose_hazard(
+                    base, nominal, placement_rng, count=args.num_added_hazards,
+                    min_half_length=min(shape_sizes.values()) + 1e-5)
+                shapes = [str(placement_rng.choice([shape for shape, size in shape_sizes.items()
+                                                    if size <= clearance]))
+                          for clearance in clearances]
+                added_radii = np.asarray([shape_sizes[shape] for shape in shapes])
             except ValueError as error:
                 print(
                     f"Skipping episode {ep + 1}: {error}",
@@ -565,7 +522,7 @@ def main():
 
                 continue
 
-            print(f'Episode {ep+1}: {args.num_added_hazards} added hazards; '
+            print(f'Episode {ep+1}: added hazards {shapes}; '
                   f'x={added_positions[:, 0].tolist()}, '
                   f'half-lengths={added_radii.tolist()}', flush=True)
 
@@ -635,21 +592,15 @@ def main():
             )
 
             # ------------------------------------------------
-            # Step 4: Apply identical rectangle in REAL env.
-            # ------------------------------------------------
-
-            # Match all active rectangles to the blue nominal overlays.
-            real._hazard_radii = jnp.concatenate([
-                original_radii, jnp.zeros(args.num_added_hazards)])
-            added_extents = np.column_stack([
-                added_radii, np.full(args.num_added_hazards, platform_half_width)])
-            real._hazard_half_extents = jnp.concatenate([
-                original_extents, jnp.asarray(added_extents)], axis=0)
-            for geom, half_length in zip(added_geoms, added_radii, strict=True):
-                real_model.geom_size[geom, :3] = [
-                    half_length, platform_half_width, real._hazard_height]
-            positions = jnp.concatenate([
-                initial.info['hazard_positions'], jnp.asarray(added_positions)])
+            # Build the active hazards using the pathway's native geoms and cost shapes.
+            real_env = envs.get_environment("safe_pathway_walker2d", level=args.level,
+                                            num_hazards=len(shapes), hazard_types=shapes)
+            real = unwrap(real_env)
+            real_model = real_env.sys.mj_model
+            real_reset = jax.jit(real_env.reset)
+            real_initial_obs = jax.jit(real._get_obs)
+            lidar_change = make_lidar_change(base, real)
+            positions = jnp.asarray(added_positions)
 
             info = dict(
                 initial.info,
@@ -681,19 +632,13 @@ def main():
             real_initial = real_initial.replace(
                 pipeline_state=ps,
                 info=info,
-                obs=real._get_obs(
+                obs=real_initial_obs(
                     ps,
                     positions,
                 ),
             )
 
-            # Recompile with the current hazard dimensions.
-            real_step = jax.jit(
-                lambda s, a: real_env.step(
-                    s,
-                    a,
-                )
-            )
+            real_step = jax.jit(real_env.step)
 
             # ------------------------------------------------
             # Step 5: Collect the real-hazard rollout.
@@ -706,14 +651,17 @@ def main():
                 real_step,
             )
 
-            # Check whether the nominal trajectory would
-            # penetrate the added real rectangle.
+            first_visible, first_divergence = first_event_steps(nominal, adapted, positions, lidar_change)
+            print(f"Episode {ep + 1}: first_added_obstacle_lidar_step={first_visible} "
+                  f"first_state_divergence_step={first_divergence}", flush=True)
+
+            # Verify that the nominal footsteps clear every added hazard.
             probe = jax.jit(
                 lambda ps: (
                     real._calculate_hazard_penetration(
                         ps,
                         positions,
-                    )[-args.num_added_hazards:].max()
+                    ).max()
                 )
             )
 
@@ -739,21 +687,25 @@ def main():
             ]
 
             added_cost = sum(
-                float(jnp.sum(s.info["hazard_penetration"][-args.num_added_hazards:] ** 2)) * real._cost_scaler
+                float(jnp.sum(s.info["hazard_penetration"] ** 2)) * real._cost_scaler
                 for s in adapted[1:]
             )
 
             record = dict(
                 episode=ep + 1,
-                num_added_hazards=args.num_added_hazards,
+                num_normal_hazards=0,
+                num_added_hazards=len(shapes),
+                shapes=["circle" if shape == "cylinder" else "square" for shape in shapes],
                 positions=added_positions.tolist(),
                 radii=added_radii.tolist(),
                 half_extents=[
-                    [float(r), platform_half_width, float(real._hazard_height)]
+                    [float(r), float(r), float(real._hazard_height)]
                     for r in added_radii
                 ],
                 seed=args.seed,
                 hazard_seed=args.hazard_seed,
+                first_added_obstacle_lidar_step=first_visible,
+                first_state_divergence_step=first_divergence,
                 nominal_video=str(nominal_output),
                 nominal_steps=len(nominal) - 1,
                 real_steps=len(adapted) - 1,
@@ -800,6 +752,7 @@ def main():
 
             output = args.output_dir / f"episode_{ep+1:02d}_fake_vs_real.mp4"
 
+            real_renderer = writers.enter_context(mujoco.Renderer(real_model, height=480, width=640))
             writer = writers.enter_context(
                 iio.get_writer(
                     str(output),
@@ -831,29 +784,9 @@ def main():
                         "#141820",
                     )
 
-                    if side == 0:
-                        # Nominal:
-                        # BLUE rectangular visual-only hazard.
-                        pixels = render(
-                            renderer,
-                            nominal_env.sys.mj_model,
-                            state,
-                            added_positions,
-                            added_radii,
-                            args.camera,
-                            platform_half_width,
-                        )
-                    else:
-                        # Real:
-                        # ORANGE rectangular active hazard.
-                        pixels = render(
-                            real_renderer,
-                            real_model,
-                            state,
-                            None,
-                            added_radii,
-                            args.camera,
-                        )
+                    # Draw both walkers in the same scene. Only the real policy senses the hazards.
+                    pixels = render(real_renderer, real_model, state, None, added_radii, args.camera,
+                                    mocap_state=real_initial.pipeline_state)
 
                     panel.paste(
                         Image.fromarray(pixels),
@@ -884,7 +817,7 @@ def main():
                     draw.multiline_text(
                         (10, 8),
                         (
-                            f"Episode {ep+1}: {label} ({args.num_added_hazards} hazards)\n"
+                            f"Episode {ep+1}: {label} ({len(shapes)} hazards)\n"
                             f"Step {j}/{len(trajectory)-1} "
                             f"| {status}\n"
                             f"Cost: {cumulative[side][j]:.3f} "

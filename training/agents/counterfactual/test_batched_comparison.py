@@ -41,12 +41,17 @@ class BatchTests(unittest.TestCase):
         network=SimpleNamespace(policy_network=SimpleNamespace(apply=lambda n,p,x:x*.1),parametric_action_distribution=distribution)
         _,run=make_branch_runner(BranchEnv(),network,(None,None),4,1,1.)
         inputs=(jnp.array([[0.],[1.],[2.]]),jnp.zeros((3,1)),jnp.zeros((3,2,3)),
-                jnp.array([[.1],[.2],[.3]]),jnp.arange(12,dtype=float).reshape(3,4,1)*.01)
+                jnp.array([[.1],[.2],[.3]]),jnp.arange(12,dtype=float).reshape(3,4,1)*.01,
+                jnp.zeros((3,4,1)).at[2,0,0].set(2.),jnp.full((3,4,1),.625),jnp.array([1,1,0]))
         batch=jax.jit(jax.vmap(run))(*inputs)
         for i in range(3):
             serial=run(*(x[i] for x in inputs))
             for key in serial:
                 np.testing.assert_allclose(batch[key][i],serial[key],rtol=1e-6,atol=1e-6)
+        # Only lane zero starts with the recorded observation and a valid action.
+        np.testing.assert_array_equal(batch['action'][0,0],[.625])
+        np.testing.assert_allclose(batch['action'][1,0],[.14])
+        np.testing.assert_allclose(batch['action'][2,0],[.28])
         np.testing.assert_array_equal(batch['valid'].sum(1),[3,2,1])
 
     def test_cache_reuses_compared_and_skipped_and_rejects_incomplete(self):

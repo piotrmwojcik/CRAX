@@ -9,7 +9,10 @@ import numpy as np
 from scipy.optimize import minimize
 from training.agents.counterfactual.soft_guidance import (
     constrained_step, conjugate_gradient, gaussian_kernel, weighted_mmd, discounted_returns)
-from training.agents.counterfactual.finetune_soft_guidance import make_rollout, make_update, evaluate_policy
+from training.agents.counterfactual.finetune_soft_guidance import make_rollout, make_update
+from training.agents.counterfactual.finetune_soft_guidance import make_mmd_update, make_ppo_evaluator
+from training import acting
+from training.agents.ppo.networks import make_inference_fn
 from training.agents.counterfactual.test_collect_rollouts import ToyEnv
 from training.agents.ppo.networks import make_ppo_networks
 from crax.envs.wrappers import training as wrappers
@@ -17,6 +20,41 @@ from training.agents.counterfactual.evaluation_report import paired_statistics, 
 
 
 class SoftGuidanceTest(unittest.TestCase):
+    def test_mmd_only_step_ignores_reward_and_cost(self):
+        net=make_ppo_networks(2,1,policy_hidden_layer_sizes=(8,),value_hidden_layer_sizes=(8,))
+        actor=net.policy_network.init(jax.random.PRNGKey(1))
+        theta,unravel=ravel_pytree(actor)
+        env=wrappers.wrap(ToyEnv(),episode_length=5)
+        data=make_rollout(env,net,None,5)(actor,jax.random.PRNGKey(2),jax.random.split(jax.random.PRNGKey(3),2))
+        features=jnp.concatenate([data['obs'],data['action']],-1).reshape(-1,3)[:6]
+        k=gaussian_kernel(features,features,1.)
+        kernels=(k,gaussian_kernel(features,features+1.,1.),k)
+        measure,grad=make_mmd_update(net,None,unravel)
+        indices=jnp.arange(6)
+        g=grad(theta,data,indices,kernels)
+        changed=dict(data,reward=data['reward']*1000,cost=data['cost']+999)
+        np.testing.assert_array_equal(g,grad(theta,changed,indices,kernels))
+        self.assertGreater(float(jnp.linalg.norm(g)),0.)
+        after=theta-.001*g
+        self.assertLess(float(measure(after,data,indices,kernels)),float(measure(theta,data,indices,kernels)))
+
+    def test_evaluation_matches_ppo_evaluator(self):
+        net=make_ppo_networks(2,1,policy_hidden_layer_sizes=(8,),value_hidden_layer_sizes=(8,))
+        actor=net.policy_network.init(jax.random.PRNGKey(1))
+        class EvalToy(ToyEnv):
+            def step(self, state, action):
+                successor = super().step(state, action)
+                return successor.replace(metrics={**state.metrics, **successor.metrics})
+        env=wrappers.wrap(EvalToy(),episode_length=5)
+        reference=acting.Evaluator(env,lambda actor:make_inference_fn(net)((None,actor)),4,5,1,jax.random.PRNGKey(10))
+        expected=reference.run_evaluation(actor,{})
+        evaluator=make_ppo_evaluator(EvalToy(),make_inference_fn(net),5,4,jax.random.PRNGKey(10))
+        actual=evaluator.run_evaluation((None,actor),{})
+        for key in expected:
+            if key not in ('eval/walltime','eval/epoch_eval_time','eval/sps'):
+                np.testing.assert_allclose(actual[key],expected[key],rtol=1e-6,atol=1e-6)
+        self.assertEqual(actual["eval/avg_episode_length"], 3.)
+
     def test_paired_intervals_and_report(self):
         before=np.array([[1.,2.,3.],[2.,10.,4.],[3.,0.,5.]])
         after=before+np.array([2.,-1.,0.])
@@ -28,18 +66,6 @@ class SoftGuidanceTest(unittest.TestCase):
             save_report(directory,before,after,60000,10,100)
             for name in ('episodes.csv','summary.json','comparison.png','comparison.pdf'):
                 self.assertGreater((directory/name).stat().st_size,0)
-
-    def test_evaluation_is_repeatable_and_uses_episode_totals(self):
-        net=make_ppo_networks(2,1,policy_hidden_layer_sizes=(8,),value_hidden_layer_sizes=(8,))
-        actor=net.policy_network.init(jax.random.PRNGKey(1))
-        rollout=make_rollout(wrappers.wrap(ToyEnv(),episode_length=5),net,None,5)
-        first=evaluate_policy(rollout,actor,10000,4)
-        second=evaluate_policy(rollout,actor,10000,4)
-        first.pop('eval/seconds'); second.pop('eval/seconds')
-        self.assertEqual(first,second)
-        self.assertEqual(first['eval/episode_length'],3.)
-        self.assertEqual(first['eval/episodes'],4)
-        self.assertGreater(first['eval/cost'],0.)
 
     def test_constrained_solution_matches_numerical_optimizer(self):
         h = np.array([[2., .2],[.2,1.]])

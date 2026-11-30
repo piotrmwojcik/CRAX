@@ -162,147 +162,114 @@ Alternatively use `SKIP_COLLECTION=1,OUTPUT_DIR=results/existing_collection`.
 `NUM_ADDED_HAZARDS` defaults to 3 and `HAZARD_SEED` to 42. Existing-dataset mode
 uses the environment and level from the source manifest and requires no checkpoint.
 
-## Fine-tuning with imperfect nominal demonstrations
+## MMD-only imitation from one expert policy
 
-`finetune_soft_guidance.py` implements the constrained policy update in
-[Jing et al., AAAI 2020](https://arxiv.org/abs/1911.07109), Algorithm 1 and
-Eqs. (3)--(9). All nominal episodes in the completed lidar-edited dataset are
-eligible demonstrations, including unchanged episodes with no feasible fake
-hazards. There is no winner filter, pairwise preference loss, behavior-cloning
-loss, or use of archived real rollouts as on-policy experience.
+`finetune_soft_guidance.py` now follows the requested MMD imitation pseudocode,
+not the original reward-maximizing constrained update. Every iteration collects
+fresh stochastic rollouts, estimates squared MMD and its policy gradient, then
+applies `theta = theta - learning_rate * gradient`. There is no feasibility
+branch, reward gradient, KL constraint, natural-gradient preconditioning,
+backtracking, or tolerance annealing. This is plain gradient descent on the
+recovery discrepancy, not the paper's KL-scaled recovery step.
 
-```bash
-python -m training.agents.counterfactual.finetune_soft_guidance \
-  --dataset results/counterfactual_ppo_collection_28964946_fake_lidar \
-  --output results/soft_guidance_trial \
-  --iterations 100 --num-envs 16
-```
-
-The checkpoint defaults to `manifest.json`'s source checkpoint. Supply
-`--checkpoint /path/to/checkpoint` if that path moved. State-based PPO/PPO-Lag
-and plain SAC checkpoints supported by the collector are accepted. The actor
-is updated, the observation normalizer and any other checkpoint parameters
-remain frozen. Saved files preserve the original network configuration and
-checkpoint tuple layout and can be loaded by the existing policy loaders.
-This is an actor fine-tune, not a resumption of PPO/SAC optimizer state.
-
-Submit from CRAX (create `logs` first):
+Use one completed lidar-edited **generation** dataset from one source expert
+checkpoint. All its nominal episodes are eligible (including unchanged episodes
+without feasible placements); real pairs and Pareto labels are not training
+inputs. The source checkpoint in the manifest initializes the actor by default.
+`--checkpoint` allows a relocated checkpoint or explicit alternative initializer.
+No expert policy ensemble or additional expert checkpoint is loaded.
 
 ```bash
-sbatch --export=ALL,DATASET_DIR=/gpfs/home2/pwojcik/CRAX/results/counterfactual_ppo_collection_28964946_fake_lidar \
+sbatch --export=ALL,DATASET_DIR=results/counterfactual_ppo_collection_29375024_fake_lidar_29375024/hazards_013/generation_000,LEARNING_RATE=0.0005 \
   finetune_soft_guidance.sbatch
 ```
 
-### Objective and algorithm
+Direct usage accepts `--learning-rate` (default 0.0005), `--iterations` (100),
+`--num-envs` (16), and `--mmd-samples` (512). The obsolete `--max-kl`,
+`--initial-tolerance`, `--annealing`, `--damping`, `--cg-iterations`,
+`--kl-samples`, and `--backtracks` options are removed. Historical constrained
+math helpers remain for regression tests but are not used by the training loop.
 
-Each iteration collects fresh stochastic episodes in the standard real-hazard
-`safe_pathway_walker2d` environment at the manifest's level. It does not replay
-the original paired boards or add their episode-specific rectangles online.
-Only the first episode per lane contributes; terminal transitions are included
-and all post-termination samples are masked. The default horizon comes from the
-dataset. Native environment reward is the objective. Costs are logged but are
-**not constrained**: this implements soft expert guidance, not PPO-Lag's safety
-constraint, and does not promise lower cost.
+Only actor parameters change; normalization statistics and critic parameters
+remain frozen. New rollouts uniformly sample saved demonstration episode boards, restoring the
+nominal initial q/qd and original hazard layout, with the recorded added
+rectangles real, lidar-visible and cost-active. Each lane samples independently
+with replacement. Unchanged demonstrations retain only their original hazards;
+unused added-hazard slots have zero extent and sit far outside lidar range. Rewards and costs are
+logged, but neither drives the update and there is no enforced safety budget.
 
-The update maximizes a local reward surrogate subject to an expert discrepancy
-bound and an old-to-new policy KL bound. It solves the local quadratic problem
-in the span of the two inverse-Fisher gradients (equivalent to the dual solution),
-uses conjugate gradients for Fisher-vector products, and backtracks to check
-empirical discrepancy and KL. An infeasible local problem uses a discrepancy
-recovery direction. Rejected proposals leave the actor unchanged. The expert
-tolerance grows as `d *= 1 + annealing` each iteration.
+### MMD estimator
 
-### Explicit estimator choices
+Features concatenate the edited observation and bounded action. A bounded expert
+reservoir samples with `gamma**t` weights. Features are standardized using frozen
+expert statistics; Gaussian bandwidth defaults to the median nonzero expert
+sample distance. Online samples also use normalized discounted occupancy.
+The discrepancy is biased empirical squared Gaussian MMD. Its gradient uses
+normalized prefix importance weights, accounting for preceding actions changing
+visited states. Kernel features stay fixed during each update; gradients flow
+through likelihood ratios, not the simulator. Saved demonstration likelihoods
+are not used. `mmd_after` is the importance-weighted estimate on the same rollout,
+not a measurement from fresh updated-policy episodes. Plain gradient descent
+has no acceptance check; decrease learning rate if updates are unstable.
 
-This is a new implementation of the method, not a reproduction of the authors'
-experimental code. The paper leaves sampling/estimation details unspecified.
-Our choices are:
+### PPO-compatible evaluation and W&B
 
-- Squared, biased empirical Gaussian-kernel MMD on normalized discounted
-  state-action occupancies. `--initial-tolerance` is in **MMD squared** units.
-- Expert features are the saved edited observation and saved bounded action.
-  Original policy log probabilities/raw actions are not used as likelihoods
-  for these edited demonstrations. Saved rewards are not needed for guidance.
-- A bounded expert reservoir samples with weights `gamma**t`; uniform sampling
-  from that reservoir approximates the expert occupancy. Feature scaling is
-  frozen from this reservoir. Kernel width defaults to its median nonzero
-  pairwise distance; `--bandwidth` overrides it.
-- For a candidate actor, online MMD sample weights use the product of action
-  likelihood ratios from the start of an episode through each selected state
-  and action. This includes the effect of preceding actions on occupancy;
-  multiplying only the current action ratio would omit that effect. We use
-  normalized weights and a fixed sample set throughout each line search.
-- Reward gradients use discounted Monte Carlo returns, a leave-one-out
-  timestep baseline, and a likelihood-ratio surrogate. No critic is trained.
-- KL is analytic for the pre-tanh diagonal Gaussians (equivalently KL after
-  their common invertible tanh transformation), measured on sampled rollout
-  states. Fisher products include damping.
+Evaluation uses the same `EvalWrapper` and `acting.generate_unroll` as PPO-Lag,
+including terminal rewards/costs and all environment metric sums. Metrics include
+`eval/episode_reward`, `eval/episode_cost`, their `_std` variants,
+`eval/avg_episode_length`, `eval/std_episode_length`, `eval/epoch_eval_time`,
+`eval/sps`, and `eval/walltime`. W&B uses collected environment steps as its
+explicit step, also stored as `num_steps`; this counts executed training scan
+steps, including post-termination lanes masked out of the imitation objective.
+Evaluation samples from the same saved demonstration board bank as training.
+It uses independent action/board-selection seeds, but is **not evaluation on
+held-out layouts**. Unlike PPO's advancing evaluation stream, fixed evaluation
+randomness is reused for paired before/after comparisons. This is an intentional difference, not a
+claim that trajectories match an unrelated PPO run.
 
-MMD and KL checks are finite-sample local estimates, not guarantees on the true
-occupancy. Long trajectory importance weights can have high variance. Tune
-`--mmd-samples`, `--max-kl`, `--initial-tolerance`, and `--annealing` using held-out
-evaluation. The standard-environment rollouts logged each iteration are training
-data, not held-out evaluation or measurements on the original paired tasks.
+Evaluate initially, every 10 iterations, and at the final iteration, using 128
+parallel stochastic episodes by default. A separate final test compares the
+original and final actors using 512 episodes and a different seed. Evaluation
+is all-at-once like PPO; lower `EVAL_EPISODES` or `FINAL_EVAL_EPISODES` if memory
+is limited. Evaluation data never enters the MMD update.
 
-Outputs: `run.json` records configuration and estimator semantics;
-`mmd_features.npz` records frozen scaling/bandwidth; `metrics.jsonl` records
-reward, cost, valid length, MMD, tolerance, KL, recovery mode and accepted step;
-`checkpoint/<iteration>` stores loadable actor snapshots. Defaults save every
-10 iterations and at the end. Failed runs keep their prior snapshots; automatic
-resume of optimizer/RNG state is not implemented.
+`run.json` records the expert checkpoint, configuration and estimator;
+`mmd_features.npz` records scaling/bandwidth; `metrics.jsonl` contains MMD,
+gradient/update norms and rollout reward/cost; `evaluation.jsonl` contains
+PPO-compatible metrics. Loadable actor checkpoints are saved every 10 iterations
+and at the end under `checkpoint/<iteration>`. Each evaluation saves paired
+`episodes.csv`, bootstrap `summary.json`, and comparison PNG/PDF charts.
+W&B receives the charts, episode tables and metrics under `eval/*` and `test/*`.
+The final independent reports are under `independent_evaluation/`.
 
-### Evaluation and W&B
+Sbatch enables online W&B by default; direct Python defaults to disabled.
+Use `WANDB_MODE`, `WANDB_PROJECT`, `WANDB_NAME`, `EVAL_EVERY`, `EVAL_EPISODES`,
+`EVAL_SEED`, `FINAL_EVAL_EPISODES`, and `FINAL_EVAL_SEED` to configure submission.
 
-Fine-tuning now evaluates the initial actor (iteration 0), every `--eval-every`
-iterations (default 10), and at the final iteration. Each evaluation runs
-`--eval-episodes` stochastic episodes (default 64) with fixed independent reset
-and action randomness controlled by `--eval-seed` (default 10000). These rollouts
-use the standard real-hazard environment at the dataset level, not archived
-paired boards; they are excluded from the training gradients and expert pool.
-Reusing the evaluation seeds supports before/after comparisons.
+### Paired policy videos during imitation
 
-W&B logs `eval/reward`, `eval/cost`, `eval/episode_length`, their population
-standard deviations, `eval/zero_cost_fraction`, episode count and evaluation
-wall time against `iteration`. Reward and cost are undiscounted episode totals,
-averaged over episodes, including the terminal transition. Training diagnostics
-use the separate `train/*` namespace. The latest evaluation and checkpoint path
-are recorded in the run summary. All evaluations also persist to
-`evaluation.jsonl`, including with W&B disabled. The W&B run is finalized by a
-context manager on normal exit or an exception.
+Videos are enabled initially, every 10 iterations, and finally. W&B logs them as
+`video/current_vs_nominal`; local MP4s and metadata are under
+`videos/<iteration>/`. `--video-every 0` (sbatch `VIDEO_EVERY=0`) disables them.
+`VIDEO_STRIDE`, `VIDEO_CAMERA`, and `VIDEO_SEED` configure rendering and sampling.
+On Snellius the sbatch uses EGL; local macOS rendering requires `MUJOCO_GL=cgl`.
 
-The sbatch defaults to W&B online in project `crax`, with run name
-`soft-guidance-<job_id>`. Authenticate on the cluster beforehand using the
-existing W&B setup. Override `WANDB_MODE`, `WANDB_PROJECT`, `WANDB_NAME`,
-`EVAL_EVERY`, `EVAL_EPISODES`, or `EVAL_SEED` via sbatch environment variables.
-The standard W&B `WANDB_ENTITY` and `WANDB_BASE_URL` settings are respected.
-Direct Python usage defaults to `--wandb-mode disabled`; use `--wandb-mode
-online --wandb-project crax` to enable uploading, or `offline` for local W&B logs.
+The left panel runs the **current actor**, from a fixed demonstration's saved
+initial physics and original hazard layout, with that demonstration's added
+hazards visible and cost-active in **yellow**. The right panel renders the
+nominal expert's **recorded physical trajectory**, with the same added hazards
+overlaid in **blue**. Original environment hazards are **red** on both sides.
+The first successfully edited episode (ordered by lane/episode) is reused for
+all videos, as is a separate video random stream. It does not reuse the recorded
+nominal action noise. The current trajectory is recorded during fresh inference,
+so videos never reconstruct it by replaying archived real actions.
 
-### Episode records, comparison bars, and final independent evaluation
-
-Each periodic evaluation now saves `evaluation/<iteration>/episodes.csv` with
-matched before/after reward, cost, and length for every episode. The initial
-actor's results are the baseline. Each directory also contains `summary.json`,
-`comparison.png`, and `comparison.pdf`. Summary intervals are 95% percentile
-bootstrap intervals from resampling matched episode pairs (2,000 resamples by
-default). Bar whiskers show uncertainty in mean episode reward/cost; the chart
-titles show paired changes and their intervals. These quantify episode sampling
-uncertainty for this run, not variability between independent training runs.
-
-W&B receives `eval/comparison` images and `eval/episode_results` tables at every
-evaluation, along with before/after/change means and CI endpoints. Aggregate
-curves remain available. Set `--eval-cost-limit` to show a specified episode-cost
-budget; no threshold is invented by default.
-
-After the last update, the original and final actors are evaluated on a separate
-set of 512 episodes with seed 60000, used only at the end. Results, intervals,
-and charts are saved under `independent_evaluation/` and uploaded under `test/*`.
-This compares the final actor, not the best actor selected from periodic scores.
-Configure via `--final-eval-episodes`, `--final-eval-seed`, and
-`--eval-bootstrap-samples`. Sbatch exposes `FINAL_EVAL_EPISODES` and
-`FINAL_EVAL_SEED`. Evaluation runs in batches of at most 32 environments to bound
-memory. Its key derivation has changed from the previous all-at-once evaluator,
-so new periodic curves use a different, consistently paired sample set.
+This paired diagnostic uses one fixed example from the same board bank used
+for training and numerical evaluation. Panel rewards
+and costs refer to their respective trajectories, and the shorter trajectory
+freezes at its last frame. At least one episode with saved added-hazard placements
+is required when videos are enabled. Rendering errors surface explicitly; for
+headless numerical-only runs disable videos.
 
 ### Batched hazard comparison and placement reuse
 

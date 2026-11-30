@@ -94,17 +94,21 @@ def make_branch_runner(real, network, params, horizon, count, half_width):
             real._hazard_half_extents = saved
 
     @jax.jit
-    def run(q, qd, positions, widths, noise):
+    def run(q, qd, positions, widths, noise, nominal_obs, nominal_actions, nominal_length):
         initial = real.reset(jax.random.PRNGKey(0))
         ps = real.pipeline_init(q, qd)
         ps = ps.replace(mocap_pos=ps.mocap_pos.at[jnp.asarray(real._hazard_mocap_ids)].set(positions))
         initial = initial.replace(pipeline_state=ps, obs=real._get_obs(ps, positions),
                                   info=dict(initial.info, hazard_positions=positions))
 
-        def body(state, epsilon):
+        def body(state, inputs):
+            epsilon, recorded_obs, recorded_action, has_recording = inputs
             logits = network.policy_network.apply(params[0], params[1], state.obs)
             dist = distribution.create_dist(logits)
             action = distribution.postprocess(dist.loc + dist.scale * epsilon)
+            # Recovering Gaussian noise and reconstructing the raw action can round.
+            same_obs = jnp.all(state.obs == recorded_obs)
+            action = jnp.where(has_recording & same_obs, recorded_action, action)
             valid = ~state.done.astype(bool)
             next_state = jax.lax.cond(valid, lambda s: step_with_extents(s, action, widths),
                                       lambda s: s, state)
@@ -115,7 +119,8 @@ def make_branch_runner(real, network, params, horizon, count, half_width):
                 added_hazard_cost=jnp.where(valid, added_cost, 0.),
                 done=next_state.done, valid=valid)
 
-        result = jax.lax.scan(body, initial, noise, length=horizon)[1]
+        inputs = (noise, nominal_obs, nominal_actions, jnp.arange(horizon) < nominal_length)
+        result = jax.lax.scan(body, initial, inputs, length=horizon)[1]
         result['truncation'] = result['valid'] & (jnp.arange(horizon) == horizon-1) & ~result['done'].astype(bool)
         result['done'] = result['done'].astype(bool) | result['truncation']
         return result
@@ -147,7 +152,7 @@ def compare_episodes(args, manifest, network, params):
         results = {}
         if active:
             padded = active + [active[-1]] * (batch_size-len(active))
-            inputs = [jnp.stack([entry[1][i] for entry in padded]) for i in range(5)]
+            inputs = [jnp.stack(values) for values in zip(*(entry[1] for entry in padded), strict=True)]
             batched = jax.device_get(run_batch(*inputs))
             for slot, (row, _) in enumerate(active):
                 results[row['pair']] = {k:v[slot] for k,v in batched.items()}
@@ -226,7 +231,9 @@ def compare_episodes(args, manifest, network, params):
                            half_lengths=widths[:placed_count].tolist(), num_added_hazards=placed_count)
                 inputs = (jnp.asarray(initials['q'][lane]), jnp.asarray(initials['qd'][lane]),
                           jnp.asarray(np.concatenate([hazard_positions, positions])),
-                          jnp.asarray(widths, dtype=jnp.float32), noise)
+                          jnp.asarray(widths, dtype=jnp.float32), noise, jnp.asarray(obs),
+                          jnp.asarray(np.pad(episode['action'], ((0, horizon-len(reward)), (0, 0)))),
+                          len(reward))
             pending.append((row, inputs))
             if len(pending) == batch_size:
                 flush(log)

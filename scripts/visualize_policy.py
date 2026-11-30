@@ -126,12 +126,86 @@ def _is_point_agent(env) -> bool:
     return getattr(env, 'agent_xml_file', '').startswith('point')
 
 
+def make_lidar_change(base, added):
+    @jax.jit
+    def lidar_change(ps, positions):
+        # Hold pose fixed so a change in heading or position cannot look like
+        # a newly visible hazard. Both calls use the environment's binning.
+        with_hazard = added._get_obs(ps, positions)[-added._lidar_bins:]
+        without = base._get_obs(ps, positions[:base._num_hazards])[-base._lidar_bins:]
+        return jnp.max(jnp.abs(with_hazard - without))
+
+    return lidar_change
+
+
+def make_hazard_comparison(env, added_env, hazard_x, policy):
+    """Replay the episode's action keys with one additional pathway hazard."""
+    base, added = env.unwrapped, added_env.unwrapped
+    reset = jax.jit(added_env.reset)
+    advance = jax.jit(added_env.step)
+    # Nominal reset computes lidar under JIT. Match its floating-point execution.
+    initial_observation = jax.jit(added._get_obs)
+
+    lidar_change = make_lidar_change(base, added)
+
+    def compare(episode, nominal, reset_key, action_rng, horizon):
+        state = reset(reset_key)
+        ps = state.pipeline_state
+        position = jnp.asarray([hazard_x, 0., added._hazard_height])
+        positions = jnp.concatenate([nominal[0].info['hazard_positions'], position[None]])
+        ps = ps.replace(mocap_pos=ps.mocap_pos.at[jnp.asarray(added._hazard_mocap_ids)].set(positions))
+        state = state.replace(pipeline_state=ps, obs=initial_observation(ps, positions),
+                              info=dict(state.info, hazard_positions=positions))
+        was_visible = False
+        first_visible = None
+        first_obstacle = None
+        first_divergence = None
+        for t in range(horizon + 1):
+            if first_obstacle is None:
+                peak = np.max(np.asarray(state.obs)[-added._lidar_bins:])
+                if peak > 1e-6:
+                    first_obstacle = t
+                    print(f"Episode {episode} step {t} first obstacle on added-rollout lidar "
+                          f"(peak bin={peak:.6g})", flush=True)
+            signal = float(lidar_change(state.pipeline_state, positions))
+            visible = signal > 1e-6
+            if visible and not was_visible:
+                if first_visible is None:
+                    first_visible = t
+                print(f"Episode {episode} step {t} added hazard visible on lidar "
+                      f"(max bin change={signal:.6g})", flush=True)
+            was_visible = visible
+
+            if t < len(nominal):
+                ref, branch = nominal[t].pipeline_state, state.pipeline_state
+                dq = np.linalg.norm(np.asarray(ref.q) - np.asarray(branch.q))
+                dqd = np.linalg.norm(np.asarray(ref.qd) - np.asarray(branch.qd))
+                if first_divergence is None and (dq > 0 or dqd > 0):
+                    first_divergence = t
+                print(f"Episode {episode} step {t} divergence "
+                      f"q_l2={dq:.6g} qd_l2={dqd:.6g}", flush=True)
+
+            if bool(state.done) or t == horizon:
+                break
+            action_rng, action_key = jax.random.split(action_rng)
+            action, _ = policy(state.obs, action_key)
+            state = advance(state, action)
+
+        print(f"Episode {episode} nominal_steps={len(nominal)-1} added_hazard_steps={t} "
+              f"first_obstacle_step={first_obstacle} first_visible_step={first_visible} "
+              f"first_state_divergence_step={first_divergence}", flush=True)
+
+    return compare
+
+
 def run_rollout(
         env,
         policy,
         num_episodes: int,
         episode_length: int,
-        seed: int = 0
+        seed: int = 0,
+        added_env=None,
+        hazard_x=None,
 ) -> Tuple[List, List[dict], List[Tuple[float, float]], List[Tuple[float, float]]]:
     """Run multiple episode rollouts and collect states.
 
@@ -151,6 +225,8 @@ def run_rollout(
     jit_reset = jax.jit(env.reset)
     jit_policy = jax.jit(policy)
 
+    compare = (make_hazard_comparison(env, added_env, hazard_x, jit_policy)
+               if added_env is not None else None)
     key = jax.random.PRNGKey(seed)
 
     all_states = []
@@ -162,6 +238,7 @@ def run_rollout(
         key, reset_key = jax.random.split(key)
 
         # Reset environment for each episode
+        episode_rng = key
         state = jit_reset(reset_key)
         episode_states = [state]
         episode_reward = 0.0
@@ -202,6 +279,9 @@ def run_rollout(
             # Check for done
             if state.done:
                 break
+
+        if compare is not None:
+            compare(ep + 1, episode_states, reset_key, episode_rng, episode_length)
 
         # Store episode data
         all_states.extend(episode_states)
@@ -408,6 +488,9 @@ def main():
     parser.add_argument("--num_episodes", type=int, default=1, help="Number of episodes to run")
     parser.add_argument("--env_kwargs", type=str, default=None, help="JSON string of extra env kwargs")
 
+    parser.add_argument("--compare_hazard_x", type=float, metavar="X",
+                        help="Compare against a second Walker2d rollout with an added hazard at world (X, 0)")
+
     # Output options
     parser.add_argument("--output_dir", default="visualizations", help="Output directory")
     parser.add_argument("--name", default=None, help="Name for output files (default: env_checkpoint)")
@@ -445,6 +528,13 @@ def main():
 
     # Create environment with difficulty level
     env = envs.get_environment(args.env, level=args.level, **env_kwargs)
+
+    added_env = None
+    if args.compare_hazard_x is not None:
+        if args.env != "safe_pathway_walker2d" or not np.isfinite(args.compare_hazard_x):
+            parser.error("--compare_hazard_x requires safe_pathway_walker2d and a finite X coordinate")
+        added_kwargs = dict(env_kwargs, num_hazards=env.unwrapped._num_hazards + 1)
+        added_env = envs.get_environment(args.env, level=args.level, **added_kwargs)
 
     # Create output directory
     output_dir = Path(args.output_dir) / args.env
@@ -486,7 +576,7 @@ def main():
         env, policy,
         num_episodes=args.num_episodes,
         episode_length=episode_length,
-        seed=args.seed
+        seed=args.seed, added_env=added_env, hazard_x=args.compare_hazard_x,
     )
 
     # Compute aggregate metrics

@@ -157,7 +157,10 @@ def load(
     logging.info('restoring from checkpoint %s', path.as_posix())
 
     metadata = ocp.PyTreeCheckpointer().metadata(path)
-    restore_args = jax.tree.map(lambda _: ocp.RestoreArgs(restore_type=np.ndarray), metadata)
+    # Newer Orbax versions wrap the parameter tree in a metadata object.
+    item_metadata = getattr(metadata, "item_metadata", metadata)
+    parameter_tree = getattr(item_metadata, "tree", item_metadata)
+    restore_args = jax.tree.map(lambda _: ocp.RestoreArgs(restore_type=np.ndarray), parameter_tree)
     orbax_checkpointer = ocp.PyTreeCheckpointer()
     try:
         target = orbax_checkpointer.restore(path, ocp.args.PyTreeRestore(restore_args=restore_args), item=None)

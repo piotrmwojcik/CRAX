@@ -112,6 +112,7 @@ def main():
     real = unwrap(real_env)
     reset, real_reset = jax.jit(env.reset), jax.jit(real_env.reset)
     radii = real._hazard_radii[:-1]
+    real_initial_obs = jax.jit(real._get_obs)
     infer = networks.make_inference_fn(net)
     policy = jax.jit(lambda params, obs, key: infer((norm, params), deterministic=False)(obs, key)[0])
 
@@ -168,7 +169,7 @@ def main():
         np.testing.assert_allclose(ri.pipeline_state.q, initial.pipeline_state.q)
         positions = jnp.concatenate([initial.info['hazard_positions'], jnp.asarray(pos[None])])
         ps = ri.pipeline_state.replace(mocap_pos=ri.pipeline_state.mocap_pos.at[jnp.array(real._hazard_mocap_ids)].set(positions))
-        ri = ri.replace(pipeline_state=ps, obs=real._get_obs(ps, positions),
+        ri = ri.replace(pipeline_state=ps, obs=real_initial_obs(ps, positions),
                         info=dict(ri.info, hazard_positions=positions))
         rm, _, ro, ra = run(ri, original, ak, real_step, True, radius)
         def wins(a, b):
