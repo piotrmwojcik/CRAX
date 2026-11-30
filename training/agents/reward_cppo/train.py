@@ -76,6 +76,7 @@ def train(
         num_fourier_features: Optional[int] = None,
         max_future_lag: Optional[int] = None,
         hidden_dim: int = 512,
+        log_std_max: float = 2.0,
         num_hidden_layers: int = 4,
         reward_shift: float = 0.0,
         absorbing_reward: float = 0.0,
@@ -102,6 +103,7 @@ def train(
       max_future_lag: optional cap on the geometric lag, bounding the on-policy
         continuation past each rollout (default: the episode length).
       hidden_dim, num_hidden_layers: width and depth of all three MLPs.
+      log_std_max: upper bound of the policy's pre-tanh log standard deviation.
       reward_shift: constant added to the reward of every live future the critic
         averages over (the absorbing state keeps reward 0), so that staying alive
         outranks falling when step rewards can be negative. Logged rewards are
@@ -135,7 +137,7 @@ def train(
 
     # Networks and optimisers.
     hidden = (hidden_dim,) * num_hidden_layers
-    actor = Actor(action_size=action_size, hidden_sizes=hidden)
+    actor = Actor(action_size=action_size, hidden_sizes=hidden, log_std_max=log_std_max)
     sa_encoder = SAEncoder(hidden_sizes=hidden, output_dim=repr_dim)
     future_encoder = FutureStateEncoder(hidden_sizes=hidden, output_dim=repr_dim)
 
