@@ -207,6 +207,9 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--reward_shift", type=float, default=0.0,
                         help="Reward CPPO: constant added to live future rewards inside the critic, "
                              "so staying alive outranks falling (logged rewards unchanged)")
+    parser.add_argument("--absorbing_reward", type=float, default=0.0,
+                        help="Reward CPPO: reward of the absorbing state after a termination "
+                             "inside the critic (negative penalises falling)")
     parser.add_argument("--gradient_log_interval", type=int, default=10,
                         help="Reward CPPO: log gradient/* metrics every N updates (0 disables)")
 

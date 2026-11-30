@@ -78,6 +78,7 @@ def train(
         hidden_dim: int = 512,
         num_hidden_layers: int = 4,
         reward_shift: float = 0.0,
+        absorbing_reward: float = 0.0,
         gradient_log_interval: int = 10,
         num_evals: int = 5,
         num_eval_envs: int = 128,
@@ -105,6 +106,8 @@ def train(
         averages over (the absorbing state keeps reward 0), so that staying alive
         outranks falling when step rewards can be negative. Logged rewards are
         unchanged.
+      absorbing_reward: reward the critic assigns to the absorbing state (after
+        a termination) instead of 0; negative values penalise falling.
       gradient_log_interval: report `gradient/*` metrics of every N-th update
         (each averaged over that update's minibatches and epochs); 0 disables.
 
@@ -227,7 +230,7 @@ def train(
         count = data["reward"].size
         # The final future feature is the presence bit: 1 live, 0 absorbing.
         live = data["future"][..., -1]
-        data["reward"] = data["reward"] + reward_shift * live
+        data["reward"] = data["reward"] + reward_shift * live + absorbing_reward * (1 - live)
 
         # Critic.
         def fit_critic(states, batch):
