@@ -57,6 +57,7 @@ srun python -u -m training.train_env \
   --temperature 0.1 \
   --num_fourier_features none \
   --num_mc_samples 32 \
+  --normalize_observations false \
   --repr_dim 64 \
   --max_future_lag 256 \
   --num_evals 20 \

@@ -31,6 +31,7 @@ from flax.training.train_state import TrainState
 
 from crax import envs
 from training import acting
+from training.acme import running_statistics, specs
 from training.agents.reward_cppo import kernel
 from training.agents.reward_cppo.networks import Actor, FutureStateEncoder, SAEncoder
 
@@ -74,6 +75,7 @@ def train(
         target_kl: Optional[float] = None,
         entropy_cost: float = 1e-3,
         num_mc_samples: int = 32,
+        normalize_observations: bool = False,
         repr_dim: int = 64,
         temperature: float = 1.0,
         num_fourier_features: Optional[int] = None,
@@ -105,6 +107,8 @@ def train(
       critic_epochs: critic epochs per rollout, if different (default: num_updates_per_batch).
       critic_learning_rate: Adam learning rate of both encoders.
       num_mc_samples: policy actions averaged to estimate V(s).
+      normalize_observations: standardise observations with running statistics
+        (updated from each rollout) for the actor and both encoders.
       repr_dim: embedding size of phi and psi.
       temperature: logits are phi . psi / temperature in the loss and the Q kernel.
       num_fourier_features: random Fourier features for the Q kernel, or None for
@@ -123,7 +127,7 @@ def train(
         (each averaged over that update's minibatches and epochs); 0 disables.
 
     Returns:
-      (make_policy, actor_params, metrics, eval_env)
+      (make_policy, (obs_stats, actor_params), metrics, eval_env)
     """
     num_timesteps = int(num_timesteps)
     if max_grad_norm is None:
@@ -179,8 +183,21 @@ def train(
         log_prob = (-0.5 * noise ** 2 - log_stds - 0.5 * jnp.log(2 * jnp.pi)).sum(-1)
         return nn.tanh(x_t), x_t, log_prob
 
-    def make_policy(actor_params, deterministic: bool = False):
+    def normalize(obs, stats):
+        # Clipped, so a dimension that rarely varies (e.g. an empty lidar bin)
+        # cannot produce huge inputs once it does.
+        return running_statistics.normalize(obs, stats, max_abs_value=10.0)
+
+    def normalize_future(future, stats):
+        # Keep the absorbing state at zero; standardise only live successors.
+        live = future[..., -1:]
+        return jnp.where(live > 0, jnp.concatenate((normalize(future[..., :-1], stats), live), -1), 0.)
+
+    def make_policy(params, deterministic: bool = False):
+        stats, actor_params = params
+
         def policy(obs, rng):
+            obs = normalize(obs, stats)
             if deterministic:
                 return nn.tanh(actor.apply(actor_params, obs)[0]), {}
             return sample_action(actor_params, obs, rng)[0], {}
@@ -214,13 +231,14 @@ def train(
 
     # One PPO update.
     @jax.jit
-    def update(actor_state, sa_state, future_state, env_state, key):
+    def update(actor_state, sa_state, future_state, obs_stats, env_state, key):
         rollout_key, future_key, critic_key, value_key, actor_key = jax.random.split(key, 5)
         old_params = actor_state.params
+        old_stats = obs_stats
 
         def rollout_step(state, rng):
             rng, sample_key = jax.random.split(rng)
-            action, x_t, log_prob = sample_action(old_params, state.obs, sample_key)
+            action, x_t, log_prob = sample_action(old_params, normalize(state.obs, old_stats), sample_key)
             next_state = train_env.step(state, action)
             step = {
                 "obs": state.obs, "action": action, "x_t": x_t, "log_prob": log_prob,
@@ -243,6 +261,10 @@ def train(
         data = {"obs": flat(traj["obs"]), "action": flat(traj["action"]), "x_t": flat(traj["x_t"]),
                 "old_log_prob": flat(traj["log_prob"]), "future": flat(future), "reward": flat(reward)}
         count = data["reward"].size
+        if normalize_observations:
+            obs_stats = running_statistics.update(obs_stats, data["obs"], std_min_value=0.1)
+        data["obs"] = normalize(data["obs"], obs_stats)
+        data["future"] = normalize_future(data["future"], obs_stats)
         # The final future feature is the presence bit: 1 live, 0 absorbing.
         live = data["future"][..., -1]
         data["reward"] = data["reward"] + reward_shift * live + absorbing_reward * (1 - live)
@@ -328,7 +350,7 @@ def train(
         metrics.update(q_taken_mean=q.mean(), v_mc_mean=v.mean(), advantage_std=advantage.std(),
                        rollout_reward_mean=traj["reward"].mean(), rollout_cost_mean=traj["cost"].mean(),
                        successor_tail_steps=tail_steps)
-        return actor_state, sa_state, future_state, env_state, metrics
+        return actor_state, sa_state, future_state, obs_stats, env_state, metrics
 
     # Evaluation and checkpointing.
     evaluator = None
@@ -342,7 +364,7 @@ def train(
     def save_checkpoint(step):
         if save_checkpoint_path is None:
             return
-        params = {"actor": actor_state.params, "sa_encoder": sa_state.params,
+        params = {"obs_stats": obs_stats, "actor": actor_state.params, "sa_encoder": sa_state.params,
                   "future_encoder": future_state.params}
         path = os.path.join(str(save_checkpoint_path), f"{step:012d}.msgpack")
         with open(path, "wb") as f:
@@ -357,9 +379,11 @@ def train(
                  num_updates, steps_per_update, updates_per_chunk)
 
     env_state = jax.jit(train_env.reset)(jax.random.split(env_key, num_envs))
+    # Identity (mean 0, std 1) until updated; stays so when normalisation is off.
+    obs_stats = running_statistics.init_state(specs.Array((obs_size,), jnp.dtype('float32')))
     metrics = {}
     if evaluator is not None and num_evals > 1:
-        metrics = evaluator.run_evaluation(actor_state.params, training_metrics={})
+        metrics = evaluator.run_evaluation((obs_stats, actor_state.params), training_metrics={})
         progress_fn(0, metrics)
 
     def log_gradient_metrics(step, train_metrics):
@@ -386,8 +410,8 @@ def train(
         chunk_sum, chunk_updates = None, 0
         for _ in range(min(updates_per_chunk, num_updates - done_updates)):
             loop_key, update_key = jax.random.split(loop_key)
-            actor_state, sa_state, future_state, env_state, train_metrics = update(
-                actor_state, sa_state, future_state, env_state, update_key)
+            actor_state, sa_state, future_state, obs_stats, env_state, train_metrics = update(
+                actor_state, sa_state, future_state, obs_stats, env_state, update_key)
             done_updates += 1
             chunk_updates += 1
             chunk_sum = train_metrics if chunk_sum is None else jax.tree_util.tree_map(
@@ -404,13 +428,13 @@ def train(
         training_metrics["training/sps"] = chunk_updates * steps_per_update / (time.time() - t0)
         progress_fn(current_step, training_metrics)
 
-        policy_params_fn(current_step, make_policy, actor_state.params)
+        policy_params_fn(current_step, make_policy, (obs_stats, actor_state.params))
         save_checkpoint(current_step)
         if evaluator is not None:
-            metrics = evaluator.run_evaluation(actor_state.params, training_metrics)
+            metrics = evaluator.run_evaluation((obs_stats, actor_state.params), training_metrics)
             progress_fn(current_step, metrics)
         else:
             metrics = training_metrics
 
     logging.info("reward_cppo total steps: %d", current_step)
-    return make_policy, actor_state.params, metrics, eval_env_raw
+    return make_policy, (obs_stats, actor_state.params), metrics, eval_env_raw
