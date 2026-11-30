@@ -77,6 +77,7 @@ def train(
         max_future_lag: Optional[int] = None,
         hidden_dim: int = 512,
         num_hidden_layers: int = 4,
+        reward_shift: float = 0.0,
         gradient_log_interval: int = 10,
         num_evals: int = 5,
         num_eval_envs: int = 128,
@@ -100,6 +101,10 @@ def train(
       max_future_lag: optional cap on the geometric lag, bounding the on-policy
         continuation past each rollout (default: the episode length).
       hidden_dim, num_hidden_layers: width and depth of all three MLPs.
+      reward_shift: constant added to the reward of every live future the critic
+        averages over (the absorbing state keeps reward 0), so that staying alive
+        outranks falling when step rewards can be negative. Logged rewards are
+        unchanged.
       gradient_log_interval: report `gradient/*` metrics of every N-th update
         (each averaged over that update's minibatches and epochs); 0 disables.
 
@@ -220,6 +225,9 @@ def train(
         data = {"obs": flat(traj["obs"]), "action": flat(traj["action"]), "x_t": flat(traj["x_t"]),
                 "old_log_prob": flat(traj["log_prob"]), "future": flat(future), "reward": flat(reward)}
         count = data["reward"].size
+        # The final future feature is the presence bit: 1 live, 0 absorbing.
+        live = data["future"][..., -1]
+        data["reward"] = data["reward"] + reward_shift * live
 
         # Critic.
         def fit_critic(states, batch):

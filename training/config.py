@@ -204,6 +204,9 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--num_hidden_layers", type=int, default=4, help="Reward CPPO: MLP depth")
     parser.add_argument("--max_future_lag", type=optional_int_type, default=None,
                         help="Reward CPPO: cap on the geometric future lag (default: episode length)")
+    parser.add_argument("--reward_shift", type=float, default=0.0,
+                        help="Reward CPPO: constant added to live future rewards inside the critic, "
+                             "so staying alive outranks falling (logged rewards unchanged)")
     parser.add_argument("--gradient_log_interval", type=int, default=10,
                         help="Reward CPPO: log gradient/* metrics every N updates (0 disables)")
 
