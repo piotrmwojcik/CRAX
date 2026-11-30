@@ -1,0 +1,68 @@
+#!/bin/bash
+# Reward CPPO (contrastive critic, no value network) on Walker Pathway L3.
+# Optimises reward only: hazard costs are logged (eval/episode_cost,
+# training/rollout_cost_mean) but not constrained.
+# Submit: mkdir -p logs && sbatch train_reward_cppo_pathway_level3.sbatch
+# Runs seed 0. Override with sbatch --array=1,2 ...
+#SBATCH --job-name=crax-reward-cppo-walker-l3
+#SBATCH --partition=gpu_a100
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=18
+#SBATCH --gpus=1
+#SBATCH --time=24:00:00
+#SBATCH --array=0
+#SBATCH --output=logs/%x-%A_%a.out
+#SBATCH --error=logs/%x-%A_%a.err
+
+set -euo pipefail
+
+module load 2024
+module load Python/3.12.3-GCCcore-13.3.0
+
+cd "$HOME/CRAX"
+source .venv-py312/bin/activate
+
+unset JAX_PLATFORMS
+export MUJOCO_GL=egl
+export WANDB_BASE_URL="${WANDB_BASE_URL:-https://api.forge.coreweave.com}"
+export PYTHONUNBUFFERED=1
+export JAX_TRACEBACK_FILTERING=off
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+
+seed="${SLURM_ARRAY_TASK_ID:-0}"
+echo "Reward CPPO L3, seed=$seed, commit $(git rev-parse --short HEAD) on $(hostname)"
+python -c "import jax; print(jax.devices()); assert any(d.platform == 'gpu' for d in jax.devices()), 'GPU not detected'"
+
+# Critic: exact kernel at temperature 0.1 (random Fourier features break down
+# below ~0.3). Each update uses num_envs * unroll_length = 32768 transitions,
+# which are also the futures the kernel averages over.
+# max_future_lag caps how far past each rollout the agent keeps stepping to
+# reach sampled futures; with gamma 0.99 about 8% of lags exceed 256.
+srun python -u -m training.train_env \
+  --alg reward_cppo \
+  --env_name safe_pathway_walker2d \
+  --difficulty 3 \
+  --num_timesteps 200000000 \
+  --num_envs 512 \
+  --unroll_length 64 \
+  --batch_size 256 \
+  --num_updates_per_batch 8 \
+  --learning_rate 3e-4 \
+  --critic_learning_rate 3e-4 \
+  --max_grad_norm 1.0 \
+  --discounting 0.99 \
+  --clipping_epsilon 0.2 \
+  --entropy_cost 1e-3 \
+  --temperature 0.1 \
+  --num_fourier_features none \
+  --num_mc_samples 32 \
+  --repr_dim 64 \
+  --max_future_lag 256 \
+  --num_evals 20 \
+  --num_eval_envs 128 \
+  --seeds "$seed" \
+  --use_wandb true \
+  --wandb_tags reward_cppo TRAIN \
+  --skip_rollout \
+  --video_fps 50

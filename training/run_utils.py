@@ -23,6 +23,7 @@ from training.agents.ppo.train import train as ppo_train
 from training.agents.ppo_lag import train as ppo_lag
 from training.agents.ppo_pid import train as ppo_pid
 from training.agents.ppo_saute import train as ppo_saute
+from training.agents.reward_cppo import train as reward_cppo
 from training.agents.sac.train import train as sac_train
 from training.agents.sac_lag import train as sac_lag
 from training.agents.sac_pid import train as sac_pid
@@ -147,6 +148,7 @@ def get_algorithm_train_fn(alg_name: str):
         'p3o': p3o,
         'focops': focops,
         'crpo': crpo,
+        'reward_cppo': reward_cppo,
         'sac': sac_train,
         'sac_lag': sac_lag,
         'sac_pid': sac_pid,

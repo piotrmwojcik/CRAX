@@ -26,6 +26,13 @@ _TRUE_STRINGS = {"1", "true", "t", "yes", "y", "on"}
 _FALSE_STRINGS = {"0", "false", "f", "no", "n", "off", ""}
 
 
+def optional_int_type(s):
+    """Parse an int, or 'none'/'null' for None."""
+    if s is None or str(s).strip().lower() in ("none", "null"):
+        return None
+    return int(s)
+
+
 def bool_type(s):
     """Parse a CLI boolean.
 
@@ -181,6 +188,22 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     # --- CRPO ---
     parser.add_argument("--crpo_eta", type=float, default=0.0,
                         help="CRPO: tolerance added to safety_bound when deciding whether to optimize reward or cost for a training step")
+
+    # --- Reward CPPO (contrastive critic) ---
+    parser.add_argument("--critic_learning_rate", type=float, default=3e-4,
+                        help="Reward CPPO: Adam learning rate of the contrastive encoders")
+    parser.add_argument("--temperature", type=float, default=1.0,
+                        help="Reward CPPO: logits are phi.psi / temperature in the loss and the Q kernel")
+    parser.add_argument("--num_fourier_features", type=optional_int_type, default=None,
+                        help="Reward CPPO: random Fourier features for the Q kernel, or 'none' for the exact "
+                             "kernel (use 'none' for temperature below ~0.3)")
+    parser.add_argument("--num_mc_samples", type=int, default=32,
+                        help="Reward CPPO: policy actions averaged to estimate V(s)")
+    parser.add_argument("--repr_dim", type=int, default=64, help="Reward CPPO: embedding size")
+    parser.add_argument("--hidden_dim", type=int, default=512, help="Reward CPPO: MLP width")
+    parser.add_argument("--num_hidden_layers", type=int, default=4, help="Reward CPPO: MLP depth")
+    parser.add_argument("--max_future_lag", type=optional_int_type, default=None,
+                        help="Reward CPPO: cap on the geometric future lag (default: episode length)")
 
     # --- SAC-Lag (off-policy) ---
     parser.add_argument("--cost_conditioning", type=bool_type, nargs="?", const=True, default=False,

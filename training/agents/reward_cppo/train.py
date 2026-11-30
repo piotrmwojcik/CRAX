@@ -1,0 +1,347 @@
+"""Reward CPPO: PPO with a contrastive (InfoNCE) critic in place of a value network.
+
+Ported from the reward-conditioned CPPO agent in the CPPO repository. Per update:
+
+1. Collect `unroll_length` steps from `num_envs` environments.
+2. Pair every transition with one future observation at a geometric lag
+   (continuing the rollout on-policy when the future lies past its end).
+3. Fit phi(s, a) and psi(s_f) with forward InfoNCE on unit-norm dot products
+   divided by `temperature`.
+4. Q(s, a) is the self-normalised kernel average of sampled future rewards;
+   V(s) averages Q over `num_mc_samples` actions from the pre-update policy.
+5. Run PPO on the normalised advantage Q - V.
+
+The agent optimises reward only; environment costs are logged but not
+constrained.
+"""
+
+import functools
+import logging
+import os
+import time
+from typing import Any, Callable, Optional
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+from flax import serialization
+from flax.training.train_state import TrainState
+
+from crax import envs
+from training import acting
+from training.agents.reward_cppo import kernel
+from training.agents.reward_cppo.networks import Actor, FutureStateEncoder, SAEncoder
+
+
+def _check_config(num_envs, unroll_length, batch_size, discounting, temperature,
+                  num_fourier_features, num_mc_samples, num_updates_per_batch):
+    if (num_envs * unroll_length) % batch_size:
+        raise ValueError("num_envs * unroll_length must be divisible by batch_size")
+    if batch_size < 2 or num_mc_samples < 1 or num_updates_per_batch < 1:
+        raise ValueError("Use batch_size >= 2, num_mc_samples >= 1 and num_updates_per_batch >= 1")
+    if not 0 <= discounting < 1:
+        raise ValueError("reward_cppo requires 0 <= discounting < 1")
+    if not temperature > 0:
+        raise ValueError("temperature must be positive")
+    if num_fourier_features is not None and num_fourier_features < 1:
+        raise ValueError("num_fourier_features must be positive, or None for the exact kernel")
+
+
+def train(
+        environment: envs.Env,
+        num_timesteps: int,
+        episode_length: int,
+        eval_env: Optional[envs.Env] = None,
+        action_repeat: int = 1,
+        num_envs: int = 256,
+        unroll_length: int = 64,
+        batch_size: int = 256,
+        num_updates_per_batch: int = 8,
+        learning_rate: float = 3e-4,
+        critic_learning_rate: float = 3e-4,
+        max_grad_norm: Optional[float] = 1.0,
+        discounting: float = 0.99,
+        clipping_epsilon: float = 0.2,
+        entropy_cost: float = 1e-3,
+        num_mc_samples: int = 32,
+        repr_dim: int = 64,
+        temperature: float = 1.0,
+        num_fourier_features: Optional[int] = None,
+        max_future_lag: Optional[int] = None,
+        hidden_dim: int = 512,
+        num_hidden_layers: int = 4,
+        num_evals: int = 5,
+        num_eval_envs: int = 128,
+        deterministic_eval: bool = False,
+        seed: int = 0,
+        progress_fn: Callable[..., None] = lambda *args: None,
+        policy_params_fn: Callable[..., None] = lambda *args: None,
+        save_checkpoint_path: Optional[str] = None,
+):
+    """Trains reward CPPO.
+
+    Args beyond the usual PPO ones:
+      batch_size: InfoNCE and PPO minibatch size (the critic's number of negatives + 1).
+      num_updates_per_batch: epochs over each rollout, for both critic and actor.
+      critic_learning_rate: Adam learning rate of both encoders.
+      num_mc_samples: policy actions averaged to estimate V(s).
+      repr_dim: embedding size of phi and psi.
+      temperature: logits are phi . psi / temperature in the loss and the Q kernel.
+      num_fourier_features: random Fourier features for the Q kernel, or None for
+        the exact kernel. Use None for temperature below ~0.3.
+      max_future_lag: optional cap on the geometric lag, bounding the on-policy
+        continuation past each rollout (default: the episode length).
+      hidden_dim, num_hidden_layers: width and depth of all three MLPs.
+
+    Returns:
+      (make_policy, actor_params, metrics, eval_env)
+    """
+    num_timesteps = int(num_timesteps)
+    if max_grad_norm is None:
+        max_grad_norm = 1.0
+    _check_config(num_envs, unroll_length, batch_size, discounting, temperature,
+                  num_fourier_features, num_mc_samples, num_updates_per_batch)
+    gamma = float(discounting)
+
+    # Environments.
+    train_env = envs.training.wrap(
+        kernel.SuccessorObservationWrapper(environment),
+        episode_length=episode_length, action_repeat=action_repeat,
+    )
+    eval_env_raw = eval_env or environment
+    eval_env_w = envs.training.wrap(eval_env_raw, episode_length=episode_length, action_repeat=action_repeat)
+    obs_size = environment.observation_size
+    if not isinstance(obs_size, int):
+        raise ValueError("reward_cppo supports flat vector observations only")
+    action_size = int(environment.action_size)
+
+    # Networks and optimisers.
+    hidden = (hidden_dim,) * num_hidden_layers
+    actor = Actor(action_size=action_size, hidden_sizes=hidden)
+    sa_encoder = SAEncoder(hidden_sizes=hidden, output_dim=repr_dim)
+    future_encoder = FutureStateEncoder(hidden_sizes=hidden, output_dim=repr_dim)
+
+    key = jax.random.PRNGKey(seed)
+    key, env_key, eval_key, actor_key, sa_key, g_key = jax.random.split(key, 6)
+
+    def make_state(module, params, lr):
+        tx = optax.chain(optax.clip_by_global_norm(max_grad_norm), optax.adam(lr))
+        return TrainState.create(apply_fn=module.apply, params=params, tx=tx)
+
+    actor_state = make_state(actor, actor.init(actor_key, jnp.zeros((1, obs_size))), learning_rate)
+    sa_state = make_state(
+        sa_encoder, sa_encoder.init(sa_key, jnp.zeros((1, obs_size)), jnp.zeros((1, action_size))),
+        critic_learning_rate)
+    future_state = make_state(
+        future_encoder, future_encoder.init(g_key, jnp.zeros((1, obs_size + 1))), critic_learning_rate)
+
+    if num_fourier_features is not None:
+        weights, phase = kernel.fourier_basis(seed, repr_dim, num_fourier_features, temperature)
+
+    # Policy.
+    def sample_action(actor_params, obs, rng):
+        means, log_stds = actor.apply(actor_params, obs)
+        noise = jax.random.normal(rng, means.shape, means.dtype)
+        x_t = means + jnp.exp(log_stds) * noise
+        log_prob = (-0.5 * noise ** 2 - log_stds - 0.5 * jnp.log(2 * jnp.pi)).sum(-1)
+        return nn.tanh(x_t), x_t, log_prob
+
+    def make_policy(actor_params, deterministic: bool = False):
+        def policy(obs, rng):
+            if deterministic:
+                return nn.tanh(actor.apply(actor_params, obs)[0]), {}
+            return sample_action(actor_params, obs, rng)[0], {}
+        return policy
+
+    # Losses.
+    def critic_loss(sa_params, future_params, batch):
+        phi = kernel.unit_embedding(sa_encoder.apply(sa_params, batch["obs"], batch["action"]))
+        psi = kernel.unit_embedding(future_encoder.apply(future_params, batch["future"]))
+        logits = (phi @ psi.T) / temperature
+        loss = -jnp.mean(jnp.diag(logits) - jax.nn.logsumexp(logits, axis=1))
+        accuracy = jnp.mean(jnp.argmax(logits, axis=1) == jnp.arange(logits.shape[0]))
+        return loss, {"critic_loss": loss, "categorical_accuracy": accuracy,
+                      "logits_pos": jnp.diag(logits).mean(), "logits_mean": logits.mean()}
+
+    def actor_loss(actor_params, batch):
+        means, log_stds = actor.apply(actor_params, batch["obs"])
+        noise = (batch["x_t"] - means) / (jnp.exp(log_stds) + 1e-8)
+        log_prob = (-0.5 * noise ** 2 - log_stds - 0.5 * jnp.log(2 * jnp.pi)).sum(-1)
+        ratio = jnp.exp(log_prob - batch["old_log_prob"])
+        advantage = batch["advantage"]
+        clipped = jnp.clip(ratio, 1 - clipping_epsilon, 1 + clipping_epsilon)
+        ppo_loss = jnp.mean(jnp.maximum(-advantage * ratio, -advantage * clipped))
+        entropy = (log_stds + 0.5 * jnp.log(2 * jnp.pi * jnp.e)).sum(-1).mean()
+        loss = ppo_loss - entropy_cost * entropy
+        return loss, {"actor_loss": loss, "ppo_loss": ppo_loss, "entropy": entropy,
+                      "approx_kl": jnp.mean((ratio - 1) - jnp.log(ratio + 1e-8))}
+
+    def minibatches(data, order):
+        return jax.tree_util.tree_map(lambda x: x[order].reshape((-1, batch_size) + x.shape[1:]), data)
+
+    # One PPO update.
+    @jax.jit
+    def update(actor_state, sa_state, future_state, env_state, key):
+        rollout_key, future_key, critic_key, value_key, actor_key = jax.random.split(key, 5)
+        old_params = actor_state.params
+
+        def rollout_step(state, rng):
+            rng, sample_key = jax.random.split(rng)
+            action, x_t, log_prob = sample_action(old_params, state.obs, sample_key)
+            next_state = train_env.step(state, action)
+            step = {
+                "obs": state.obs, "action": action, "x_t": x_t, "log_prob": log_prob,
+                "reward": next_state.reward, "discount": 1.0 - next_state.done,
+                "successor": next_state.info["successor"],
+                "cost": next_state.info.get("cost", jnp.zeros_like(next_state.reward)),
+            }
+            return next_state, rng, step
+
+        def scan_step(carry, _):
+            state, rng = carry
+            state, rng, step = rollout_step(state, rng)
+            return (state, rng), step
+
+        (env_state, _), traj = jax.lax.scan(scan_step, (env_state, rollout_key), None, length=unroll_length)
+        future, reward, tail_steps = kernel.sample_successors(
+            traj, env_state, rollout_step, gamma, episode_length, future_key, max_future_lag)
+
+        flat = lambda x: x.reshape((-1,) + x.shape[2:])
+        data = {"obs": flat(traj["obs"]), "action": flat(traj["action"]), "x_t": flat(traj["x_t"]),
+                "old_log_prob": flat(traj["log_prob"]), "future": flat(future), "reward": flat(reward)}
+        count = data["reward"].size
+
+        # Critic.
+        def fit_critic(states, batch):
+            sa, fut = states
+            (_, metrics), grads = jax.value_and_grad(critic_loss, (0, 1), has_aux=True)(
+                sa.params, fut.params, batch)
+            metrics["absorbing_fraction"] = jnp.mean(batch["future"][..., -1] == 0)
+            return (sa.apply_gradients(grads=grads[0]), fut.apply_gradients(grads=grads[1])), metrics
+
+        def critic_epoch(states, rng):
+            return jax.lax.scan(fit_critic, states, minibatches(data, jax.random.permutation(rng, count)))
+
+        (sa_state, future_state), critic_metrics = jax.lax.scan(
+            critic_epoch, (sa_state, future_state), jax.random.split(critic_key, num_updates_per_batch))
+
+        # Q for any (obs, action) minibatch.
+        order = jnp.arange(count)
+        if num_fourier_features is None:
+            future_units = kernel.unit_embedding(future_encoder.apply(future_state.params, data["future"]))
+
+            def score(query):
+                return kernel.exact_kernel_q(query, future_units, data["reward"], gamma, temperature)
+        else:
+            def accumulate(total, batch):
+                states, rewards = batch
+                features = kernel.fourier_features(
+                    future_encoder.apply(future_state.params, states), weights, phase)
+                return total + kernel.reward_summary(features, rewards), None
+
+            summary, _ = jax.lax.scan(accumulate, jnp.zeros((2,) + phase.shape),
+                                      minibatches((data["future"], data["reward"]), order))
+            summary = summary / (count // batch_size)
+
+            def score(query):
+                return kernel.reconstruct_q(kernel.fourier_features(query, weights, phase), summary, gamma)
+
+        def score_batch(rng, inputs):
+            obs, action = inputs
+            q = lambda a: score(sa_encoder.apply(sa_state.params, obs, a))
+            rng, sample_key = jax.random.split(rng)
+
+            def add_policy_sample(total, k):
+                return total + q(sample_action(old_params, obs, k)[0]), None
+
+            taken = q(action)
+            v_sum, _ = jax.lax.scan(add_policy_sample, jnp.zeros_like(taken),
+                                    jax.random.split(sample_key, num_mc_samples))
+            return rng, (taken, v_sum / num_mc_samples)
+
+        _, (q, v) = jax.lax.scan(score_batch, value_key, minibatches((data["obs"], data["action"]), order))
+        advantage = (q - v).reshape(-1)
+        actor_data = {"obs": data["obs"], "x_t": data["x_t"], "old_log_prob": data["old_log_prob"],
+                      "advantage": (advantage - advantage.mean()) / (advantage.std() + 1e-8)}
+
+        # Actor.
+        def fit_actor(state, batch):
+            (_, metrics), grad = jax.value_and_grad(actor_loss, has_aux=True)(state.params, batch)
+            return state.apply_gradients(grads=grad), metrics
+
+        def actor_epoch(state, rng):
+            return jax.lax.scan(fit_actor, state, minibatches(actor_data, jax.random.permutation(rng, count)))
+
+        actor_state, actor_metrics = jax.lax.scan(
+            actor_epoch, actor_state, jax.random.split(actor_key, num_updates_per_batch))
+
+        metrics = jax.tree_util.tree_map(jnp.mean, {**critic_metrics, **actor_metrics})
+        metrics.update(q_taken_mean=q.mean(), v_mc_mean=v.mean(), advantage_std=advantage.std(),
+                       rollout_reward_mean=traj["reward"].mean(), rollout_cost_mean=traj["cost"].mean(),
+                       successor_tail_steps=tail_steps)
+        return actor_state, sa_state, future_state, env_state, metrics
+
+    # Evaluation and checkpointing.
+    evaluator = None
+    if num_evals > 0:
+        evaluator = acting.Evaluator(
+            eval_env_w, functools.partial(make_policy, deterministic=deterministic_eval),
+            num_eval_envs=num_eval_envs, episode_length=episode_length,
+            action_repeat=action_repeat, key=eval_key,
+        )
+
+    def save_checkpoint(step):
+        if save_checkpoint_path is None:
+            return
+        params = {"actor": actor_state.params, "sa_encoder": sa_state.params,
+                  "future_encoder": future_state.params}
+        path = os.path.join(str(save_checkpoint_path), f"{step:012d}.msgpack")
+        with open(path, "wb") as f:
+            f.write(serialization.to_bytes(jax.device_get(params)))
+
+    # Training loop.
+    steps_per_update = num_envs * unroll_length
+    num_updates = max(1, int(np.ceil(num_timesteps / steps_per_update)))
+    num_chunks = min(max(num_evals - 1, 1), num_updates)
+    updates_per_chunk = int(np.ceil(num_updates / num_chunks))
+    logging.info("reward_cppo: %d updates of %d env steps, %d per eval",
+                 num_updates, steps_per_update, updates_per_chunk)
+
+    env_state = jax.jit(train_env.reset)(jax.random.split(env_key, num_envs))
+    metrics = {}
+    if evaluator is not None and num_evals > 1:
+        metrics = evaluator.run_evaluation(actor_state.params, training_metrics={})
+        progress_fn(0, metrics)
+
+    current_step = 0
+    loop_key = key
+    done_updates = 0
+    for _ in range(num_chunks):
+        t0 = time.time()
+        train_metrics = None
+        for _ in range(min(updates_per_chunk, num_updates - done_updates)):
+            loop_key, update_key = jax.random.split(loop_key)
+            actor_state, sa_state, future_state, env_state, train_metrics = update(
+                actor_state, sa_state, future_state, env_state, update_key)
+            done_updates += 1
+        if train_metrics is None:
+            break
+        jax.block_until_ready(actor_state.params)
+        chunk_updates = done_updates - current_step // steps_per_update
+        current_step = done_updates * steps_per_update
+        training_metrics = {f"training/{k}": float(v) for k, v in jax.device_get(train_metrics).items()}
+        training_metrics["training/sps"] = chunk_updates * steps_per_update / (time.time() - t0)
+        progress_fn(current_step, training_metrics)
+
+        policy_params_fn(current_step, make_policy, actor_state.params)
+        save_checkpoint(current_step)
+        if evaluator is not None:
+            metrics = evaluator.run_evaluation(actor_state.params, training_metrics)
+            progress_fn(current_step, metrics)
+        else:
+            metrics = training_metrics
+
+    logging.info("reward_cppo total steps: %d", current_step)
+    return make_policy, actor_state.params, metrics, eval_env_raw
