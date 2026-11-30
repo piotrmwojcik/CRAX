@@ -37,7 +37,7 @@ from training.agents.reward_cppo.networks import Actor, FutureStateEncoder, SAEn
 
 # Reported per update under gradient/ (training/ holds the per-eval means).
 GRADIENT_METRICS = ("critic_loss", "categorical_accuracy", "absorbing_fraction", "actor_loss",
-                    "ppo_loss", "entropy", "approx_kl", "advantage_std")
+                    "ppo_loss", "entropy", "approx_kl", "advantage_std", "actor_epochs")
 
 
 def _check_config(num_envs, unroll_length, batch_size, discounting, temperature,
@@ -71,6 +71,7 @@ def train(
         discounting: float = 0.99,
         clipping_epsilon: float = 0.2,
         advantage_std_floor: float = 0.0,
+        target_kl: Optional[float] = None,
         entropy_cost: float = 1e-3,
         num_mc_samples: int = 32,
         repr_dim: int = 64,
@@ -99,6 +100,8 @@ def train(
       advantage_std_floor: advantages are divided by max(std, floor) instead of
         std, so near-zero advantages (e.g. once falls vanish) are not scaled up
         to unit size. Measured in raw Q units.
+      target_kl: if set, stop the actor's epochs for a rollout once an epoch's
+        mean approx KL exceeds it (the first epoch always runs).
       critic_epochs: critic epochs per rollout, if different (default: num_updates_per_batch).
       critic_learning_rate: Adam learning rate of both encoders.
       num_mc_samples: policy actions averaged to estimate V(s).
@@ -303,11 +306,23 @@ def train(
             (_, metrics), grad = jax.value_and_grad(actor_loss, has_aux=True)(state.params, batch)
             return state.apply_gradients(grads=grad), metrics
 
-        def actor_epoch(state, rng):
-            return jax.lax.scan(fit_actor, state, minibatches(actor_data, jax.random.permutation(rng, count)))
+        def actor_epoch(carry, rng):
+            state, stopped = carry
+            new_state, epoch_metrics = jax.lax.scan(
+                fit_actor, state, minibatches(actor_data, jax.random.permutation(rng, count)))
+            # An epoch after the KL limit was hit is computed but discarded.
+            state = jax.tree_util.tree_map(lambda old, new: jnp.where(stopped, old, new), state, new_state)
+            ran = 1.0 - stopped.astype(jnp.float32)
+            if target_kl is not None:
+                stopped = stopped | (epoch_metrics["approx_kl"].mean() > target_kl)
+            return (state, stopped), (jax.tree_util.tree_map(jnp.mean, epoch_metrics), ran)
 
-        actor_state, actor_metrics = jax.lax.scan(
-            actor_epoch, actor_state, jax.random.split(actor_key, num_updates_per_batch))
+        (actor_state, _), (epoch_metrics, ran) = jax.lax.scan(
+            actor_epoch, (actor_state, jnp.array(False)), jax.random.split(actor_key, num_updates_per_batch))
+        # Means over the epochs that were applied.
+        actor_metrics = jax.tree_util.tree_map(lambda m: jnp.sum(m * ran) / jnp.maximum(ran.sum(), 1.0),
+                                               epoch_metrics)
+        actor_metrics["actor_epochs"] = ran.sum()
 
         metrics = jax.tree_util.tree_map(jnp.mean, {**critic_metrics, **actor_metrics})
         metrics.update(q_taken_mean=q.mean(), v_mc_mean=v.mean(), advantage_std=advantage.std(),

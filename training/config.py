@@ -207,6 +207,9 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--advantage_std_floor", type=float, default=0.0,
                         help="Reward CPPO: divide advantages by max(std, floor) so tiny advantages "
                              "are not amplified (raw Q units)")
+    parser.add_argument("--target_kl", type=float, default=None,
+                        help="Reward CPPO: stop the actor's epochs on a rollout once an epoch's mean "
+                             "approx KL exceeds this (default: no limit)")
     parser.add_argument("--critic_epochs", type=optional_int_type, default=None,
                         help="Reward CPPO: critic epochs per rollout (default: --num_updates_per_batch)")
     parser.add_argument("--log_std_max", type=float, default=2.0,
