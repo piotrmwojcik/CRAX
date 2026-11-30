@@ -64,6 +64,7 @@ def train(
         unroll_length: int = 64,
         batch_size: int = 256,
         num_updates_per_batch: int = 8,
+        critic_epochs: Optional[int] = None,
         learning_rate: float = 3e-4,
         critic_learning_rate: float = 3e-4,
         max_grad_norm: Optional[float] = 1.0,
@@ -94,6 +95,7 @@ def train(
     Args beyond the usual PPO ones:
       batch_size: InfoNCE and PPO minibatch size (the critic's number of negatives + 1).
       num_updates_per_batch: epochs over each rollout, for both critic and actor.
+      critic_epochs: critic epochs per rollout, if different (default: num_updates_per_batch).
       critic_learning_rate: Adam learning rate of both encoders.
       num_mc_samples: policy actions averaged to estimate V(s).
       repr_dim: embedding size of phi and psi.
@@ -122,6 +124,10 @@ def train(
     _check_config(num_envs, unroll_length, batch_size, discounting, temperature,
                   num_fourier_features, num_mc_samples, num_updates_per_batch)
     gamma = float(discounting)
+    if critic_epochs is None:
+        critic_epochs = num_updates_per_batch
+    if critic_epochs < 1:
+        raise ValueError("critic_epochs must be at least 1")
 
     # Environments.
     train_env = envs.training.wrap(
@@ -246,7 +252,7 @@ def train(
             return jax.lax.scan(fit_critic, states, minibatches(data, jax.random.permutation(rng, count)))
 
         (sa_state, future_state), critic_metrics = jax.lax.scan(
-            critic_epoch, (sa_state, future_state), jax.random.split(critic_key, num_updates_per_batch))
+            critic_epoch, (sa_state, future_state), jax.random.split(critic_key, critic_epochs))
 
         # Q for any (obs, action) minibatch.
         order = jnp.arange(count)

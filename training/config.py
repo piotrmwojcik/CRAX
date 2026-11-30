@@ -204,6 +204,8 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--num_hidden_layers", type=int, default=4, help="Reward CPPO: MLP depth")
     parser.add_argument("--max_future_lag", type=optional_int_type, default=None,
                         help="Reward CPPO: cap on the geometric future lag (default: episode length)")
+    parser.add_argument("--critic_epochs", type=optional_int_type, default=None,
+                        help="Reward CPPO: critic epochs per rollout (default: --num_updates_per_batch)")
     parser.add_argument("--log_std_max", type=float, default=2.0,
                         help="Reward CPPO: upper bound of the policy's pre-tanh log std "
                              "(the CPPO reward config used 1.0)")
