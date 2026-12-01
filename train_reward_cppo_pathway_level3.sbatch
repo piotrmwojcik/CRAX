@@ -34,11 +34,16 @@ seed="${SLURM_ARRAY_TASK_ID:-0}"
 echo "Reward CPPO L3, seed=$seed, commit $(git rev-parse --short HEAD) on $(hostname)"
 python -c "import jax; print(jax.devices()); assert any(d.platform == 'gpu' for d in jax.devices()), 'GPU not detected'"
 
-# Critic: exact kernel at temperature 0.1 (random Fourier features break down
+# Critic: exact kernel at temperature 0.3 (random Fourier features break down
 # below ~0.3). Each update uses num_envs * unroll_length = 32768 transitions,
 # which are also the futures the kernel averages over.
 # max_future_lag caps how far past each rollout the agent keeps stepping to
-# reach sampled futures; with gamma 0.99 about 8% of lags exceed 256.
+# reach sampled futures; with gamma 0.98 under 1% of lags exceed 256.
+# Against falling early: reward_shift adds 0.005 to every live future's reward
+# in the critic (logged eval rewards are unshifted), so surviving beats the
+# absorbing state's reward of 0. Actor stability: 4 actor epochs stopped early
+# at approx KL 0.05, log std capped at 1.0, and advantages divided by at least
+# 0.01. The critic keeps 8 epochs per rollout.
 srun python -u -m training.train_env \
   --alg reward_cppo \
   --env_name safe_pathway_walker2d \
@@ -47,23 +52,28 @@ srun python -u -m training.train_env \
   --num_envs 512 \
   --unroll_length 64 \
   --batch_size 256 \
-  --num_updates_per_batch 8 \
+  --num_updates_per_batch 4 \
+  --critic_epochs 8 \
   --learning_rate 3e-4 \
   --critic_learning_rate 3e-4 \
   --max_grad_norm 1.0 \
-  --discounting 0.99 \
+  --discounting 0.98 \
   --clipping_epsilon 0.2 \
   --entropy_cost 1e-3 \
-  --temperature 0.1 \
+  --temperature 0.3 \
   --num_fourier_features none \
   --num_mc_samples 32 \
   --normalize_observations false \
   --repr_dim 64 \
   --max_future_lag 256 \
+  --reward_shift 0.005 \
+  --log_std_max 1.0 \
+  --target_kl 0.05 \
+  --advantage_std_floor 0.01 \
   --num_evals 20 \
   --num_eval_envs 128 \
   --seeds "$seed" \
   --use_wandb true \
-  --wandb_tags reward_cppo TRAIN \
+  --wandb_tags reward_cppo TRAIN shift \
   --skip_rollout \
   --video_fps 50
