@@ -128,6 +128,12 @@ def train(
         `episodic/*` (means over training episodes that ended since the last
         report) uses the same interval, or every 10 updates when it is 0.
 
+    Step counting: `num_timesteps`, the logged step and `training/sps` count every
+    environment step simulated, including the on-policy continuation past each
+    rollout that supplies late futures (`training/successor_tail_steps`), so
+    they compare directly with PPO. `training/rollout_steps` counts only the
+    steps that entered training batches.
+
     Returns:
       (make_policy, (obs_stats, actor_params), metrics, eval_env)
     """
@@ -379,13 +385,16 @@ def train(
         with open(path, "wb") as f:
             f.write(serialization.to_bytes(jax.device_get(params)))
 
-    # Training loop.
+    # Training loop. Each update simulates its rollout plus a variable on-policy
+    # tail (up to max_future_lag steps per environment); both count as env steps.
     steps_per_update = num_envs * unroll_length
-    num_updates = max(1, int(np.ceil(num_timesteps / steps_per_update)))
-    num_chunks = min(max(num_evals - 1, 1), num_updates)
-    updates_per_chunk = int(np.ceil(num_updates / num_chunks))
-    logging.info("reward_cppo: %d updates of %d env steps, %d per eval",
-                 num_updates, steps_per_update, updates_per_chunk)
+    max_tail = num_envs * min(max_future_lag or episode_length, episode_length)
+    num_chunks = max(num_evals - 1, 1)
+    steps_per_chunk = num_timesteps / num_chunks
+    logging.info("reward_cppo: %d rollout + up to %d tail env steps per update, "
+                 "about %d updates, eval every %d env steps",
+                 steps_per_update, max_tail,
+                 int(np.ceil(num_timesteps / (steps_per_update + max_tail))), int(steps_per_chunk))
 
     env_state = jax.jit(train_env.reset)(jax.random.split(env_key, num_envs))
     # Identity (mean 0, std 1) until updated; stays so when normalisation is off.
@@ -427,36 +436,41 @@ def train(
             row["episodic/num_episodes"] = count
             progress_fn(step, row)
 
-    current_step = 0
+    current_step = 0  # every simulated env step: rollouts and tails
+    rollout_steps = 0  # env steps that entered training batches
     loop_key = key
     done_updates = 0
-    for _ in range(num_chunks):
+    for chunk in range(num_chunks):
         t0 = time.time()
+        chunk_start = current_step
+        chunk_end = num_timesteps if chunk == num_chunks - 1 else int(round((chunk + 1) * steps_per_chunk))
         chunk_sum, chunk_updates = None, 0
-        for _ in range(min(updates_per_chunk, num_updates - done_updates)):
+        while current_step < chunk_end:
             loop_key, update_key = jax.random.split(loop_key)
             actor_state, sa_state, future_state, obs_stats, env_state, train_metrics = update(
                 actor_state, sa_state, future_state, obs_stats, env_state, update_key)
             done_updates += 1
             chunk_updates += 1
+            rollout_steps += steps_per_update
+            current_step += steps_per_update + int(train_metrics["successor_tail_steps"])
             episodes = train_metrics.pop("episodic")
             episodic_sum = episodes if episodic_sum is None else jax.tree_util.tree_map(
                 jnp.add, episodic_sum, episodes)
             chunk_sum = train_metrics if chunk_sum is None else jax.tree_util.tree_map(
                 jnp.add, chunk_sum, train_metrics)
             if gradient_log_interval > 0 and done_updates % gradient_log_interval == 0:
-                log_gradient_metrics(done_updates * steps_per_update, train_metrics)
+                log_gradient_metrics(current_step, train_metrics)
             if done_updates % (gradient_log_interval or 10) == 0:
-                log_episodic_metrics(done_updates * steps_per_update)
+                log_episodic_metrics(current_step)
         if chunk_sum is None:
             break
         jax.block_until_ready(actor_state.params)
-        current_step = done_updates * steps_per_update
         log_episodic_metrics(current_step)
         # Mean over every update since the previous eval.
         training_metrics = {f"training/{k}": float(v) / chunk_updates
                             for k, v in jax.device_get(chunk_sum).items()}
-        training_metrics["training/sps"] = chunk_updates * steps_per_update / (time.time() - t0)
+        training_metrics["training/sps"] = (current_step - chunk_start) / (time.time() - t0)
+        training_metrics["training/rollout_steps"] = rollout_steps
         progress_fn(current_step, training_metrics)
 
         policy_params_fn(current_step, make_policy, (obs_stats, actor_state.params))
