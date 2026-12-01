@@ -48,7 +48,7 @@ srun python -u -m training.train_env \
   --alg reward_cppo \
   --env_name safe_pathway_walker2d \
   --difficulty 3 \
-  --num_timesteps 200000000 \
+  --num_timesteps 500000000 \
   --num_envs 512 \
   --unroll_length 64 \
   --batch_size 256 \
