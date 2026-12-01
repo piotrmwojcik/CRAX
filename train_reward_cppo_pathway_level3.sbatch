@@ -35,10 +35,15 @@ echo "Reward CPPO L3, seed=$seed, commit $(git rev-parse --short HEAD) on $(host
 python -c "import jax; print(jax.devices()); assert any(d.platform == 'gpu' for d in jax.devices()), 'GPU not detected'"
 
 # Critic: exact kernel at temperature 0.3 (random Fourier features break down
-# below ~0.3). Each update uses num_envs * unroll_length = 32768 transitions,
-# which are also the futures the kernel averages over.
-# max_future_lag caps how far past each rollout the agent keeps stepping to
-# reach sampled futures; with gamma 0.98 under 1% of lags exceed 256.
+# below ~0.3). Each update collects num_envs * unroll_length = 131072
+# transitions in minibatches of 1024 (InfoNCE: 1023 negatives).
+# Futures past a rollout's end come from continuing every environment
+# on-policy for up to max_future_lag = 256 steps (with gamma 0.98 under 1% of
+# lags exceed 256). Those steps are real environment interactions and count
+# towards num_timesteps; with unroll_length 256 they are about half the total
+# (they were 80% with unroll_length 64).
+# Q and V are scored against a random 32768 of the rollout's futures, with
+# 8 policy actions per state for V.
 # Against falling early: reward_shift adds 0.005 to every live future's reward
 # in the critic (logged eval rewards are unshifted), so surviving beats the
 # absorbing state's reward of 0. Actor stability: 4 actor epochs stopped early
@@ -50,8 +55,8 @@ srun python -u -m training.train_env \
   --difficulty 3 \
   --num_timesteps 500000000 \
   --num_envs 512 \
-  --unroll_length 64 \
-  --batch_size 256 \
+  --unroll_length 256 \
+  --batch_size 1024 \
   --num_updates_per_batch 4 \
   --critic_epochs 8 \
   --learning_rate 3e-4 \
@@ -62,7 +67,8 @@ srun python -u -m training.train_env \
   --entropy_cost 1e-3 \
   --temperature 0.3 \
   --num_fourier_features none \
-  --num_mc_samples 32 \
+  --num_mc_samples 8 \
+  --num_kernel_futures 32768 \
   --normalize_observations false \
   --repr_dim 64 \
   --max_future_lag 256 \
@@ -74,6 +80,6 @@ srun python -u -m training.train_env \
   --num_eval_envs 128 \
   --seeds "$seed" \
   --use_wandb true \
-  --wandb_tags reward_cppo TRAIN shift \
+  --wandb_tags reward_cppo TRAIN shift tailcount \
   --skip_rollout \
   --video_fps 50
