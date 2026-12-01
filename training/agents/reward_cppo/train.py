@@ -339,16 +339,24 @@ def train(
             (_, metrics), grad = jax.value_and_grad(actor_loss, has_aux=True)(state.params, batch)
             return state.apply_gradients(grads=grad), metrics
 
+        def run_actor_epoch(state, rng):
+            state, epoch_metrics = jax.lax.scan(
+                fit_actor, state, minibatches(actor_data, jax.random.permutation(rng, count)))
+            return state, jax.tree_util.tree_map(jnp.mean, epoch_metrics)
+
+        def skip_actor_epoch(state, rng):
+            # Same output structure as run_actor_epoch, without the computation.
+            shapes = jax.eval_shape(run_actor_epoch, state, rng)[1]
+            return state, jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
+
         def actor_epoch(carry, rng):
             state, stopped = carry
-            new_state, epoch_metrics = jax.lax.scan(
-                fit_actor, state, minibatches(actor_data, jax.random.permutation(rng, count)))
-            # An epoch after the KL limit was hit is computed but discarded.
-            state = jax.tree_util.tree_map(lambda old, new: jnp.where(stopped, old, new), state, new_state)
+            # Epochs after the KL limit was hit are skipped (a real branch, not computed).
+            state, epoch_metrics = jax.lax.cond(stopped, skip_actor_epoch, run_actor_epoch, state, rng)
             ran = 1.0 - stopped.astype(jnp.float32)
             if target_kl is not None:
-                stopped = stopped | (epoch_metrics["approx_kl"].mean() > target_kl)
-            return (state, stopped), (jax.tree_util.tree_map(jnp.mean, epoch_metrics), ran)
+                stopped = stopped | (epoch_metrics["approx_kl"] > target_kl)
+            return (state, stopped), (epoch_metrics, ran)
 
         (actor_state, _), (epoch_metrics, ran) = jax.lax.scan(
             actor_epoch, (actor_state, jnp.array(False)), jax.random.split(actor_key, num_updates_per_batch))
