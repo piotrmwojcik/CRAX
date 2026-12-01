@@ -75,6 +75,7 @@ def train(
         target_kl: Optional[float] = None,
         entropy_cost: float = 1e-3,
         num_mc_samples: int = 32,
+        num_kernel_futures: Optional[int] = None,
         normalize_observations: bool = False,
         repr_dim: int = 64,
         temperature: float = 1.0,
@@ -107,6 +108,9 @@ def train(
       critic_epochs: critic epochs per rollout, if different (default: num_updates_per_batch).
       critic_learning_rate: Adam learning rate of both encoders.
       num_mc_samples: policy actions averaged to estimate V(s).
+      num_kernel_futures: with the exact kernel, Q and V average over this many
+        futures drawn at random (without replacement) from the rollout's, instead
+        of all of them; cost scales linearly with it. None uses all.
       normalize_observations: standardise observations with running statistics
         (updated from each rollout) for the actor and both encoders.
       repr_dim: embedding size of phi and psi.
@@ -143,6 +147,11 @@ def train(
     _check_config(num_envs, unroll_length, batch_size, discounting, temperature,
                   num_fourier_features, num_mc_samples, num_updates_per_batch)
     gamma = float(discounting)
+    if num_kernel_futures is not None:
+        if num_fourier_features is not None:
+            raise ValueError("num_kernel_futures applies to the exact kernel (num_fourier_features None)")
+        if not 1 <= num_kernel_futures <= num_envs * unroll_length:
+            raise ValueError("num_kernel_futures must be in [1, num_envs * unroll_length]")
     if critic_epochs is None:
         critic_epochs = num_updates_per_batch
     if critic_epochs < 1:
@@ -297,10 +306,15 @@ def train(
         # Q for any (obs, action) minibatch.
         order = jnp.arange(count)
         if num_fourier_features is None:
-            future_units = kernel.unit_embedding(future_encoder.apply(future_state.params, data["future"]))
+            kernel_futures, kernel_rewards = data["future"], data["reward"]
+            if num_kernel_futures is not None and num_kernel_futures < count:
+                # fold_in keeps the other keys, and so default runs, unchanged.
+                subset = jax.random.permutation(jax.random.fold_in(value_key, 1), count)[:num_kernel_futures]
+                kernel_futures, kernel_rewards = kernel_futures[subset], kernel_rewards[subset]
+            future_units = kernel.unit_embedding(future_encoder.apply(future_state.params, kernel_futures))
 
             def score(query):
-                return kernel.exact_kernel_q(query, future_units, data["reward"], gamma, temperature)
+                return kernel.exact_kernel_q(query, future_units, kernel_rewards, gamma, temperature)
         else:
             def accumulate(total, batch):
                 states, rewards = batch

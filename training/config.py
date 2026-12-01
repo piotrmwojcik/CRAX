@@ -199,6 +199,9 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
                              "kernel (use 'none' for temperature below ~0.3)")
     parser.add_argument("--num_mc_samples", type=int, default=32,
                         help="Reward CPPO: policy actions averaged to estimate V(s)")
+    parser.add_argument("--num_kernel_futures", type=optional_int_type, default=None,
+                        help="Reward CPPO: random subset of the rollout's futures the exact Q kernel "
+                             "averages over, or 'none' for all (cheaper Q and V)")
     parser.add_argument("--repr_dim", type=int, default=64, help="Reward CPPO: embedding size")
     parser.add_argument("--hidden_dim", type=int, default=512, help="Reward CPPO: MLP width")
     parser.add_argument("--num_hidden_layers", type=int, default=4, help="Reward CPPO: MLP depth")
