@@ -42,12 +42,12 @@ exec "$python_bin" -u -m training.train_env \
   --batch_size 1024 \
   --num_updates_per_batch 4 \
   --critic_epochs 8 \
-  --learning_rate 3e-4 \
+  --learning_rate 1e-4 \
   --critic_learning_rate 3e-4 \
   --max_grad_norm 1.0 \
   --discounting 0.98 \
   --clipping_epsilon 0.2 \
-  --entropy_cost 1e-3 \
+  --entropy_cost 1e-4 \
   --temperature 0.3 \
   --num_fourier_features none \
   --num_mc_samples 8 \
@@ -58,7 +58,7 @@ exec "$python_bin" -u -m training.train_env \
   --reward_shift 0.005 \
   --log_std_max 1.0 \
   --target_kl 0.05 \
-  --advantage_std_floor 0.01 \
+  --advantage_std_floor 0.001 \
   --num_evals "$num_evals" \
   --num_eval_envs "$num_eval_envs" \
   --seeds "$seed" \

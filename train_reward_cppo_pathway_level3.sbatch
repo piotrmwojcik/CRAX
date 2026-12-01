@@ -46,9 +46,11 @@ python -c "import jax; print(jax.devices()); assert any(d.platform == 'gpu' for 
 # 8 policy actions per state for V.
 # Against falling early: reward_shift adds 0.005 to every live future's reward
 # in the critic (logged eval rewards are unshifted), so surviving beats the
-# absorbing state's reward of 0. Actor stability: 4 actor epochs stopped early
-# at approx KL 0.05, log std capped at 1.0, and advantages divided by at least
-# 0.01. The critic keeps 8 epochs per rollout.
+# absorbing state's reward of 0. Actor stability: learning rate 1e-4 (at 3e-4 a
+# single epoch reached approx KL 0.13-0.39), up to 4 actor epochs stopped early
+# at approx KL 0.05, log std capped at 1.0, entropy bonus 1e-4, and advantages
+# divided by at least 0.001 (raw advantage std is about 0.002-0.005, so 0.01
+# damped them). The critic keeps 8 epochs per rollout at learning rate 3e-4.
 srun python -u -m training.train_env \
   --alg reward_cppo \
   --env_name safe_pathway_walker2d \
@@ -59,12 +61,12 @@ srun python -u -m training.train_env \
   --batch_size 1024 \
   --num_updates_per_batch 4 \
   --critic_epochs 8 \
-  --learning_rate 3e-4 \
+  --learning_rate 1e-4 \
   --critic_learning_rate 3e-4 \
   --max_grad_norm 1.0 \
   --discounting 0.98 \
   --clipping_epsilon 0.2 \
-  --entropy_cost 1e-3 \
+  --entropy_cost 1e-4 \
   --temperature 0.3 \
   --num_fourier_features none \
   --num_mc_samples 8 \
@@ -75,11 +77,11 @@ srun python -u -m training.train_env \
   --reward_shift 0.005 \
   --log_std_max 1.0 \
   --target_kl 0.05 \
-  --advantage_std_floor 0.01 \
+  --advantage_std_floor 0.001 \
   --num_evals 20 \
   --num_eval_envs 128 \
   --seeds "$seed" \
   --use_wandb true \
-  --wandb_tags reward_cppo TRAIN shift tailcount \
+  --wandb_tags reward_cppo TRAIN shift tailcount lr1e-4 \
   --skip_rollout \
   --video_fps 50
