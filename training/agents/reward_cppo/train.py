@@ -125,6 +125,8 @@ def train(
         a termination) instead of 0; negative values penalise falling.
       gradient_log_interval: report `gradient/*` metrics of every N-th update
         (each averaged over that update's minibatches and epochs); 0 disables.
+        `episodic/*` (means over training episodes that ended since the last
+        report) uses the same interval, or every 10 updates when it is 0.
 
     Returns:
       (make_policy, (obs_stats, actor_params), metrics, eval_env)
@@ -251,6 +253,9 @@ def train(
         def scan_step(carry, _):
             state, rng = carry
             state, rng, step = rollout_step(state, rng)
+            # Episode totals kept by the episode wrapper; read where an episode ends.
+            step["episode_metrics"] = state.info["episode_metrics"]
+            step["episode_done"] = state.info["episode_done"]
             return (state, rng), step
 
         (env_state, _), traj = jax.lax.scan(scan_step, (env_state, rollout_key), None, length=unroll_length)
@@ -350,6 +355,10 @@ def train(
         metrics.update(q_taken_mean=q.mean(), v_mc_mean=v.mean(), advantage_std=advantage.std(),
                        rollout_reward_mean=traj["reward"].mean(), rollout_cost_mean=traj["cost"].mean(),
                        successor_tail_steps=tail_steps)
+        # Sums over episodes that ended in this rollout, logged as episodic/* means.
+        ended = traj["episode_done"]
+        metrics["episodic"] = {name: jnp.sum(value * ended) for name, value in traj["episode_metrics"].items()}
+        metrics["episodic"]["count"] = jnp.sum(ended)
         return actor_state, sa_state, future_state, obs_stats, env_state, metrics
 
     # Evaluation and checkpointing.
@@ -402,6 +411,22 @@ def train(
         except ImportError:
             pass
 
+    episodic_sum = None
+
+    def log_episodic_metrics(step):
+        # Mean of each episode total over the episodes that ended since the last call,
+        # like the episodic/* metrics of the PPO agents.
+        nonlocal episodic_sum
+        if episodic_sum is None:
+            return
+        totals = jax.device_get(episodic_sum)
+        episodic_sum = None
+        count = float(totals.pop("count"))
+        if count > 0:
+            row = {f"episodic/{name}": float(value) / count for name, value in totals.items()}
+            row["episodic/num_episodes"] = count
+            progress_fn(step, row)
+
     current_step = 0
     loop_key = key
     done_updates = 0
@@ -414,14 +439,20 @@ def train(
                 actor_state, sa_state, future_state, obs_stats, env_state, update_key)
             done_updates += 1
             chunk_updates += 1
+            episodes = train_metrics.pop("episodic")
+            episodic_sum = episodes if episodic_sum is None else jax.tree_util.tree_map(
+                jnp.add, episodic_sum, episodes)
             chunk_sum = train_metrics if chunk_sum is None else jax.tree_util.tree_map(
                 jnp.add, chunk_sum, train_metrics)
             if gradient_log_interval > 0 and done_updates % gradient_log_interval == 0:
                 log_gradient_metrics(done_updates * steps_per_update, train_metrics)
+            if done_updates % (gradient_log_interval or 10) == 0:
+                log_episodic_metrics(done_updates * steps_per_update)
         if chunk_sum is None:
             break
         jax.block_until_ready(actor_state.params)
         current_step = done_updates * steps_per_update
+        log_episodic_metrics(current_step)
         # Mean over every update since the previous eval.
         training_metrics = {f"training/{k}": float(v) / chunk_updates
                             for k, v in jax.device_get(chunk_sum).items()}
