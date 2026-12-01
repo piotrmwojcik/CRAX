@@ -213,6 +213,9 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--target_kl", type=float, default=None,
                         help="Reward CPPO: stop the actor's epochs on a rollout once an epoch's mean "
                              "approx KL exceeds this (default: no limit)")
+    parser.add_argument("--kl_stop_per_minibatch", type=bool_type, nargs="?", const=True, default=False,
+                        help="Reward CPPO: check target_kl before every actor minibatch step instead of "
+                             "after every epoch")
     parser.add_argument("--critic_epochs", type=optional_int_type, default=None,
                         help="Reward CPPO: critic epochs per rollout (default: --num_updates_per_batch)")
     parser.add_argument("--log_std_max", type=float, default=2.0,

@@ -73,6 +73,7 @@ def train(
         clipping_epsilon: float = 0.2,
         advantage_std_floor: float = 0.0,
         target_kl: Optional[float] = None,
+        kl_stop_per_minibatch: bool = False,
         entropy_cost: float = 1e-3,
         num_mc_samples: int = 32,
         num_kernel_futures: Optional[int] = None,
@@ -103,6 +104,10 @@ def train(
       advantage_std_floor: advantages are divided by max(std, floor) instead of
         std, so near-zero advantages (e.g. once falls vanish) are not scaled up
         to unit size. Measured in raw Q units.
+      kl_stop_per_minibatch: with target_kl, check the limit before every actor
+        minibatch step instead of after every epoch: the step whose minibatch
+        already exceeds target_kl, and every later one in this update, is
+        skipped. `actor_epochs` then counts fractional epochs.
       target_kl: if set, stop the actor's epochs for a rollout once an epoch's
         mean approx KL exceeds it (the first epoch always runs).
       critic_epochs: critic epochs per rollout, if different (default: num_updates_per_batch).
@@ -353,29 +358,52 @@ def train(
             (_, metrics), grad = jax.value_and_grad(actor_loss, has_aux=True)(state.params, batch)
             return state.apply_gradients(grads=grad), metrics
 
-        def run_actor_epoch(state, rng):
-            state, epoch_metrics = jax.lax.scan(
-                fit_actor, state, minibatches(actor_data, jax.random.permutation(rng, count)))
-            return state, jax.tree_util.tree_map(jnp.mean, epoch_metrics)
+        def try_actor_step(state, batch):
+            (_, step_metrics), grad = jax.value_and_grad(actor_loss, has_aux=True)(state.params, batch)
+            # approx_kl is measured at the current parameters, before this step.
+            over = step_metrics["approx_kl"] > target_kl
+            state = jax.lax.cond(over, lambda s: s, lambda s: s.apply_gradients(grads=grad), state)
+            return state, step_metrics, over
 
-        def skip_actor_epoch(state, rng):
-            # Same output structure as run_actor_epoch, without the computation.
-            shapes = jax.eval_shape(run_actor_epoch, state, rng)[1]
-            return state, jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
+        def skip_actor_step(state, batch):
+            shapes = jax.eval_shape(try_actor_step, state, batch)[1]
+            return state, jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, x.dtype), shapes), jnp.array(True)
 
-        def actor_epoch(carry, rng):
+        def actor_step(carry, batch):
             state, stopped = carry
-            # Epochs after the KL limit was hit are skipped (a real branch, not computed).
-            state, epoch_metrics = jax.lax.cond(stopped, skip_actor_epoch, run_actor_epoch, state, rng)
-            ran = 1.0 - stopped.astype(jnp.float32)
+            # Once the limit is hit, later minibatches are not computed at all.
+            state, step_metrics, over = jax.lax.cond(stopped, skip_actor_step, try_actor_step, state, batch)
+            stopped = stopped | over
+            return (state, stopped), (step_metrics, 1.0 - stopped.astype(jnp.float32))
+
+        def run_actor_epoch(carry, rng):
+            batches = minibatches(actor_data, jax.random.permutation(rng, count))
+            if kl_stop_per_minibatch and target_kl is not None:
+                carry, (step_metrics, applied) = jax.lax.scan(actor_step, carry, batches)
+                # Means over the minibatch steps that were applied.
+                epoch_metrics = jax.tree_util.tree_map(
+                    lambda m: jnp.sum(m * applied) / jnp.maximum(applied.sum(), 1.0), step_metrics)
+                return carry, (epoch_metrics, applied.mean())
+            state, stopped = carry
+            state, step_metrics = jax.lax.scan(fit_actor, state, batches)
+            epoch_metrics = jax.tree_util.tree_map(jnp.mean, step_metrics)
             if target_kl is not None:
                 stopped = stopped | (epoch_metrics["approx_kl"] > target_kl)
-            return (state, stopped), (epoch_metrics, ran)
+            return (state, stopped), (epoch_metrics, jnp.float32(1.0))
+
+        def skip_actor_epoch(carry, rng):
+            # Same output structure as run_actor_epoch, without the computation.
+            shapes = jax.eval_shape(run_actor_epoch, carry, rng)[1]
+            return carry, jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
+
+        def actor_epoch(carry, rng):
+            # Epochs after the KL limit was hit are skipped (a real branch, not computed).
+            return jax.lax.cond(carry[1], skip_actor_epoch, run_actor_epoch, carry, rng)
 
         (actor_state, _), (epoch_metrics, ran) = jax.lax.scan(
             actor_epoch, (actor_state, jnp.array(False)), jax.random.split(actor_key, num_updates_per_batch))
-        # Means over the epochs that were applied.
-        actor_metrics = jax.tree_util.tree_map(lambda m: jnp.sum(m * ran) / jnp.maximum(ran.sum(), 1.0),
+        # Means over the epochs that were applied, weighted by the share of each that ran.
+        actor_metrics = jax.tree_util.tree_map(lambda m: jnp.sum(m * ran) / jnp.maximum(ran.sum(), 1e-6),
                                                epoch_metrics)
         actor_metrics["actor_epochs"] = ran.sum()
 
