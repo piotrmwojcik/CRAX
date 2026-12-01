@@ -47,7 +47,7 @@ exec "$python_bin" -u -m training.train_env \
   --max_grad_norm 1.0 \
   --discounting 0.98 \
   --clipping_epsilon 0.2 \
-  --entropy_cost 1e-4 \
+  --entropy_cost 0 \
   --temperature 0.3 \
   --num_fourier_features none \
   --num_mc_samples 8 \
@@ -56,8 +56,9 @@ exec "$python_bin" -u -m training.train_env \
   --repr_dim 64 \
   --max_future_lag 256 \
   --reward_shift 0.005 \
-  --log_std_max 1.0 \
+  --log_std_max 0.0 \
   --target_kl 0.05 \
+  --kl_stop_per_minibatch true \
   --advantage_std_floor 0.001 \
   --num_evals "$num_evals" \
   --num_eval_envs "$num_eval_envs" \
